@@ -10,9 +10,13 @@
  */
 #include "netlink.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <net/if.h> /* if_nametoindex; no linux/if.h here */
 #include <stdio.h>
 #include <string.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 #include <systemd/sd-event.h>
 
@@ -75,12 +79,83 @@ static void test_netlink_new_free(void)
 	sd_event_unref(event);
 }
 
+static void test_get_linklocal(void)
+{
+	struct in6_addr a;
+	/* lo only has ::1, which is not link-local: expect -ENOENT. */
+	int r = drcom_netlink_get_linklocal("lo", &a);
+	CHECK(r == -ENOENT, "lo link-local: expected -ENOENT, got %d", r);
+
+	r = drcom_netlink_get_linklocal("this_iface_does_not_exist", &a);
+	CHECK(r == -ENODEV, "bad iface: expected -ENODEV, got %d", r);
+	CHECK(drcom_netlink_get_linklocal("", &a) == -EINVAL, "empty name accepted");
+	CHECK(drcom_netlink_get_linklocal(NULL, &a) == -EINVAL, "NULL name accepted");
+	CHECK(drcom_netlink_get_linklocal("lo", NULL) == -EINVAL, "NULL out accepted");
+}
+
+static void count_cb(int ifindex,
+					 const struct in6_addr *addr,
+					 bool is_proxy,
+					 int state,
+					 bool removed,
+					 void *userdata)
+{
+	(void)ifindex;
+	(void)addr;
+	(void)is_proxy;
+	(void)state;
+	(void)removed;
+	*(int *)userdata += 1;
+}
+
+static void test_dump_neigh(void)
+{
+	/* Dump must succeed without root; entries (if any) are counted. */
+	static int count;
+	count = 0;
+	int r = drcom_netlink_dump_neigh(0, count_cb, &count);
+	CHECK(r == 0, "dump_neigh failed: %d (%s)", r, strerror(-r));
+	CHECK(drcom_netlink_dump_neigh(0, NULL, NULL) == -EINVAL, "NULL cb accepted");
+	printf("dumped %d neighbor entries\n", count);
+}
+
+static void test_neigh_proxy_route_host(void)
+{
+	if (geteuid() != 0) {
+		fprintf(stderr,
+				"SKIP: proxy neigh/route tests need CAP_NET_ADMIN (E2E covers them)\n");
+		return;
+	}
+	int lo = (int)if_nametoindex("lo");
+	struct in6_addr a;
+	inet_pton(AF_INET6, "fe80::54321", &a);
+
+	int r = drcom_netlink_neigh_proxy(lo, &a, true);
+	CHECK(r == 0, "neigh_proxy add failed: %d (%s)", r, strerror(-r));
+	r = drcom_netlink_neigh_proxy(lo, &a, true);
+	CHECK(r == 0, "neigh_proxy idempotent add failed: %d", r);
+	r = drcom_netlink_neigh_proxy(lo, &a, false);
+	CHECK(r == 0, "neigh_proxy del failed: %d", r);
+	r = drcom_netlink_neigh_proxy(lo, &a, false);
+	CHECK(r == 0, "neigh_proxy del of missing entry failed: %d", r);
+
+	r = drcom_netlink_route_host(lo, &a, true);
+	CHECK(r == 0, "route_host add failed: %d (%s)", r, strerror(-r));
+	r = drcom_netlink_route_host(lo, &a, false);
+	CHECK(r == 0, "route_host del failed: %d", r);
+	r = drcom_netlink_route_host(lo, &a, false);
+	CHECK(r == 0, "route_host del of missing entry failed: %d", r);
+}
+
 int main(void)
 {
 	test_query_loopback();
 	test_query_nonexistent();
 	test_query_empty_name();
 	test_netlink_new_free();
+	test_get_linklocal();
+	test_dump_neigh();
+	test_neigh_proxy_route_host();
 
 	if (failures == 0) {
 		printf("test_netlink: PASS\n");

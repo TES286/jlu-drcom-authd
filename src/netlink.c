@@ -19,10 +19,12 @@
 #include "log.h"
 #include "netlink.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/if.h>
 #include <linux/if_link.h>
+#include <linux/neighbour.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h> /* SIOCGIFFLAGS */
@@ -31,14 +33,20 @@
 #include <string.h>
 #include <sys/ioctl.h> /* ioctl() */
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <systemd/sd-event.h>
+
+/* if_nametoindex() is declared in <net/if.h>, which cannot be included
+ * together with <linux/if.h> (conflicting IFF_* definitions). */
+unsigned int if_nametoindex(const char *ifname);
 
 struct drcom_netlink {
 	int fd;
 	sd_event_source *io_source;
 	drcom_link_cb_t cb;
+	drcom_neigh_cb_t neigh_cb;
 	void *userdata;
 };
 
@@ -70,6 +78,34 @@ static int parse_ifinfomsg(const struct nlmsghdr *nh,
 			memcpy(out_ifname, RTA_DATA(rta), len);
 			out_ifname[len] = 0;
 		}
+	}
+	return 0;
+}
+
+/** Parse an RTM_NEWNEIGH/RTM_DELNEIGH message into its fields. */
+static int parse_ndmsg(const struct nlmsghdr *nh,
+					   int *out_ifindex,
+					   struct in6_addr *out_addr,
+					   bool *out_is_proxy,
+					   int *out_state)
+{
+	if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ndmsg)))
+		return -EBADMSG;
+
+	const struct ndmsg *nd = (const struct ndmsg *)NLMSG_DATA(nh);
+	if (nd->ndm_family != AF_INET6)
+		return -EPROTO; /* caller ignores non-IPv6 entries */
+
+	*out_ifindex = nd->ndm_ifindex;
+	*out_is_proxy = (nd->ndm_flags & NTF_PROXY) != 0;
+	*out_state = nd->ndm_state;
+	*out_addr = (struct in6_addr){0};
+
+	const struct rtattr *rta = (const struct rtattr *)RTM_RTA(nd);
+	size_t remaining = RTM_PAYLOAD(nh);
+	for (; RTA_OK(rta, remaining); rta = RTA_NEXT(rta, remaining)) {
+		if (rta->rta_type == NDA_DST && RTA_PAYLOAD(rta) == sizeof(*out_addr))
+			memcpy(out_addr, RTA_DATA(rta), sizeof(*out_addr));
 	}
 	return 0;
 }
@@ -109,6 +145,23 @@ static int on_netlink_io(sd_event_source *s, int fd, uint32_t revents, void *use
 				continue;
 			}
 
+			if (nh->nlmsg_type == RTM_NEWNEIGH || nh->nlmsg_type == RTM_DELNEIGH) {
+				int ifindex;
+				struct in6_addr addr;
+				bool is_proxy;
+				int state;
+				if (parse_ndmsg(nh, &ifindex, &addr, &is_proxy, &state) == 0 &&
+					nl->neigh_cb) {
+					nl->neigh_cb(ifindex,
+								 &addr,
+								 is_proxy,
+								 state,
+								 nh->nlmsg_type == RTM_DELNEIGH,
+								 nl->userdata);
+				}
+				continue;
+			}
+
 			if (nh->nlmsg_type != RTM_NEWLINK && nh->nlmsg_type != RTM_DELLINK)
 				continue;
 
@@ -141,6 +194,16 @@ int drcom_netlink_new(drcom_netlink_t **out,
 					  drcom_link_cb_t cb,
 					  void *userdata)
 {
+	return drcom_netlink_new_full(out, event, RTMGRP_LINK, cb, NULL, userdata);
+}
+
+int drcom_netlink_new_full(drcom_netlink_t **out,
+						   sd_event *event,
+						   uint32_t groups,
+						   drcom_link_cb_t cb,
+						   drcom_neigh_cb_t neigh_cb,
+						   void *userdata)
+{
 	if (!out || !event)
 		return -EINVAL;
 
@@ -149,6 +212,7 @@ int drcom_netlink_new(drcom_netlink_t **out,
 		return -ENOMEM;
 	nl->fd = -1;
 	nl->cb = cb;
+	nl->neigh_cb = neigh_cb;
 	nl->userdata = userdata;
 
 	nl->fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
@@ -160,7 +224,7 @@ int drcom_netlink_new(drcom_netlink_t **out,
 
 	struct sockaddr_nl sa = {0};
 	sa.nl_family = AF_NETLINK;
-	sa.nl_groups = RTMGRP_LINK;
+	sa.nl_groups = groups;
 	if (bind(nl->fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
 		int e = errno;
 		close(nl->fd);
@@ -217,4 +281,299 @@ int drcom_netlink_query_link(const char *ifname)
 	unsigned flags = (unsigned)(unsigned short)ifr.ifr_flags;
 	bool link_up = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
 	return link_up ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* IPv6 NDP-relay support. */
+
+/** Monotonic sequence counter for one-shot netlink requests. */
+static uint32_t nl_seq;
+
+struct nl_req_buf {
+	struct nlmsghdr nh;
+	union {
+		struct ndmsg nd;
+		struct rtmsg rt;
+		struct ifaddrmsg ifa;
+	} u;
+	uint8_t attrs[128];
+};
+
+/** Append an rtattr with @p data to the request buffer; returns 0 or -ENOBUFS. */
+static int
+req_append_attr(struct nl_req_buf *b, unsigned short type, const void *data, size_t len)
+{
+	size_t off = NLMSG_ALIGN(b->nh.nlmsg_len);
+	size_t need = off + RTA_SPACE(len);
+	if (need > sizeof(*b))
+		return -ENOBUFS;
+
+	struct rtattr *rta = (struct rtattr *)((uint8_t *)b + off);
+	rta->rta_type = type;
+	rta->rta_len = (unsigned short)RTA_LENGTH(len);
+	memcpy(RTA_DATA(rta), data, len);
+	b->nh.nlmsg_len = (uint32_t)need;
+	return 0;
+}
+
+/** Open a blocking NETLINK_ROUTE socket for one-shot request/response. */
+static int nl_request_socket(void)
+{
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	if (fd < 0)
+		return -errno;
+
+	struct timeval tv = {.tv_sec = 0, .tv_usec = 250 * 1000};
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+	struct sockaddr_nl sa = {0};
+	sa.nl_family = AF_NETLINK;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		int e = errno;
+		close(fd);
+		return -e;
+	}
+	return fd;
+}
+
+/**
+ * Send a request and wait for the NLM_F_ERROR ack.  -ENOENT is tolerated
+ * when @p tolerate_enoent (idempotent deletes) and returned as success.
+ */
+static int nl_talk(int fd, const struct nl_req_buf *b, bool tolerate_enoent)
+{
+	ssize_t n = send(fd, b, b->nh.nlmsg_len, 0);
+	if (n < 0)
+		return -errno;
+
+	for (;;) {
+		uint8_t rbuf[8192];
+		n = recv(fd, rbuf, sizeof(rbuf), 0);
+		if (n < 0)
+			return -errno;
+
+		const struct nlmsghdr *nh = (const struct nlmsghdr *)rbuf;
+		if (!NLMSG_OK(nh, (size_t)n))
+			return -EBADMSG;
+		if (nh->nlmsg_type == NLMSG_ERROR) {
+			const struct nlmsgerr *err = (const struct nlmsgerr *)NLMSG_DATA(nh);
+			if (err->error == 0)
+				return 0;
+			if (err->error == -ENOENT && tolerate_enoent)
+				return 0;
+			return err->error;
+		}
+		/* Non-ack replies (e.g. concurrent notifications) are skipped. */
+	}
+}
+
+int drcom_netlink_neigh_proxy(int ifindex, const struct in6_addr *addr, bool add)
+{
+	if (ifindex <= 0 || !addr)
+		return -EINVAL;
+
+	struct nl_req_buf b = {0};
+	b.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	b.nh.nlmsg_type = add ? RTM_NEWNEIGH : RTM_DELNEIGH;
+	b.nh.nlmsg_flags =
+		NLM_F_REQUEST | NLM_F_ACK | (add ? (NLM_F_CREATE | NLM_F_REPLACE) : 0);
+	b.nh.nlmsg_seq = ++nl_seq;
+	b.u.nd.ndm_family = AF_INET6;
+	b.u.nd.ndm_ifindex = ifindex;
+	b.u.nd.ndm_state = NUD_PERMANENT;
+	b.u.nd.ndm_flags = NTF_PROXY;
+
+	int r = req_append_attr(&b, NDA_DST, addr, sizeof(*addr));
+	if (r < 0)
+		return r;
+
+	int fd = nl_request_socket();
+	if (fd < 0)
+		return fd;
+	r = nl_talk(fd, &b, !add);
+	close(fd);
+	return r;
+}
+
+int drcom_netlink_route_host(int ifindex, const struct in6_addr *addr, bool add)
+{
+	if (ifindex <= 0 || !addr)
+		return -EINVAL;
+
+	struct nl_req_buf b = {0};
+	b.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+	b.nh.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE;
+	b.nh.nlmsg_flags =
+		NLM_F_REQUEST | NLM_F_ACK | (add ? (NLM_F_CREATE | NLM_F_REPLACE) : 0);
+	b.nh.nlmsg_seq = ++nl_seq;
+	b.u.rt.rtm_family = AF_INET6;
+	b.u.rt.rtm_dst_len = 128;
+	b.u.rt.rtm_table = RT_TABLE_MAIN;
+	b.u.rt.rtm_protocol = RTPROT_STATIC;
+	b.u.rt.rtm_scope = RT_SCOPE_UNIVERSE;
+	b.u.rt.rtm_type = RTN_UNICAST;
+
+	static const uint32_t metric = 1024;
+	int r = req_append_attr(&b, RTA_DST, addr, sizeof(*addr));
+	if (r == 0)
+		r = req_append_attr(&b, RTA_OIF, &ifindex, sizeof(ifindex));
+	if (r == 0)
+		r = req_append_attr(&b, RTA_PRIORITY, &metric, sizeof(metric));
+	if (r < 0)
+		return r;
+
+	int fd = nl_request_socket();
+	if (fd < 0)
+		return fd;
+	r = nl_talk(fd, &b, !add);
+	close(fd);
+	return r;
+}
+
+int drcom_netlink_dump_neigh(int ifindex, drcom_neigh_cb_t cb, void *userdata)
+{
+	if (!cb)
+		return -EINVAL;
+
+	struct nl_req_buf b = {0};
+	b.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	b.nh.nlmsg_type = RTM_GETNEIGH;
+	b.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	b.nh.nlmsg_seq = ++nl_seq;
+	b.u.nd.ndm_family = AF_INET6;
+
+	int fd = nl_request_socket();
+	if (fd < 0)
+		return fd;
+
+	int rc = 0;
+	if (send(fd, &b, b.nh.nlmsg_len, 0) < 0) {
+		rc = -errno;
+		close(fd);
+		return rc;
+	}
+
+	for (;;) {
+		uint8_t buf[8192];
+		ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		if (n < 0) {
+			rc = -errno;
+			break;
+		}
+
+		bool done = false;
+		for (const struct nlmsghdr *nh = (const struct nlmsghdr *)buf;
+			 NLMSG_OK(nh, (size_t)n);
+			 nh = NLMSG_NEXT(nh, n)) {
+			if (nh->nlmsg_type == NLMSG_DONE) {
+				done = true;
+				break;
+			}
+			if (nh->nlmsg_type == NLMSG_ERROR) {
+				const struct nlmsgerr *err = (const struct nlmsgerr *)NLMSG_DATA(nh);
+				rc = err->error != 0 ? err->error : -EIO;
+				done = true;
+				break;
+			}
+			if (nh->nlmsg_type != RTM_NEWNEIGH)
+				continue;
+
+			int idx;
+			struct in6_addr addr;
+			bool is_proxy;
+			int state;
+			if (parse_ndmsg(nh, &idx, &addr, &is_proxy, &state) != 0)
+				continue; /* non-IPv6 entry */
+			if (ifindex && idx != ifindex)
+				continue;
+			cb(idx, &addr, is_proxy, state, false, userdata);
+		}
+		if (done || rc)
+			break;
+	}
+	close(fd);
+	return rc;
+}
+
+int drcom_netlink_get_linklocal(const char *ifname, struct in6_addr *out)
+{
+	if (!ifname || !*ifname || !out)
+		return -EINVAL;
+
+	unsigned idx = if_nametoindex(ifname);
+	if (idx == 0)
+		return -ENODEV;
+
+	struct nl_req_buf b = {0};
+	b.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
+	b.nh.nlmsg_type = RTM_GETADDR;
+	b.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	b.nh.nlmsg_seq = ++nl_seq;
+	b.u.ifa.ifa_family = AF_INET6;
+
+	int fd = nl_request_socket();
+	if (fd < 0)
+		return fd;
+
+	int rc = -ENOENT;
+	if (send(fd, &b, b.nh.nlmsg_len, 0) < 0) {
+		rc = -errno;
+		close(fd);
+		return rc;
+	}
+
+	for (;;) {
+		uint8_t buf[8192];
+		ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break; /* dump finished without NLMSG_DONE seen */
+			rc = -errno;
+			break;
+		}
+
+		bool done = false;
+		bool found = false;
+		for (const struct nlmsghdr *nh = (const struct nlmsghdr *)buf;
+			 NLMSG_OK(nh, (size_t)n);
+			 nh = NLMSG_NEXT(nh, n)) {
+			if (nh->nlmsg_type == NLMSG_DONE) {
+				done = true;
+				break;
+			}
+			if (nh->nlmsg_type == NLMSG_ERROR) {
+				const struct nlmsgerr *err = (const struct nlmsgerr *)NLMSG_DATA(nh);
+				rc = err->error != 0 ? err->error : -EIO;
+				done = true;
+				break;
+			}
+			if (nh->nlmsg_type != RTM_NEWADDR)
+				continue;
+
+			const struct ifaddrmsg *ifa = (const struct ifaddrmsg *)NLMSG_DATA(nh);
+			if (ifa->ifa_family != AF_INET6 || ifa->ifa_index != idx)
+				continue;
+
+			struct in6_addr addr;
+			const struct rtattr *rta = (const struct rtattr *)IFA_RTA(ifa);
+			size_t remaining = IFA_PAYLOAD(nh);
+			for (; RTA_OK(rta, remaining); rta = RTA_NEXT(rta, remaining)) {
+				if (rta->rta_type != IFA_LOCAL || RTA_PAYLOAD(rta) != sizeof(addr))
+					continue;
+				memcpy(&addr, RTA_DATA(rta), sizeof(addr));
+				if (IN6_IS_ADDR_LINKLOCAL(&addr)) {
+					memcpy(out, &addr, sizeof(addr));
+					rc = 0;
+					found = true;
+					break;
+				}
+			}
+			if (found)
+				break;
+		}
+		if (done || found || rc != -ENOENT)
+			break;
+	}
+	close(fd);
+	return rc;
 }

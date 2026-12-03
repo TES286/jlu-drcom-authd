@@ -20,6 +20,7 @@
 #ifndef DRCOM_NETLINK_H
 #define DRCOM_NETLINK_H
 
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -70,6 +71,86 @@ void drcom_netlink_free(drcom_netlink_t *nl);
  * @return 1 if link is up, 0 if down, negative errno on error.
  */
 int drcom_netlink_query_link(const char *ifname);
+
+/* ------------------------------------------------------------------ */
+/* IPv6 NDP-relay support: proxy neighbor entries, /128 host routes,
+ * neighbor notifications and dumps.  Used by the IPv6Relay engine. */
+
+/**
+ * Callback invoked on every IPv6 neighbor-table change notification.
+ *
+ * @param ifindex  Interface the entry belongs to.
+ * @param addr     Neighbor address (valid while the callback runs).
+ * @param is_proxy True when the entry carries NTF_PROXY (installed by us).
+ * @param nud_state Raw ndm_state (NUD_REACHABLE, NUD_STALE, ...).
+ * @param removed  True for RTM_DELNEIGH, false for RTM_NEWNEIGH.
+ * @param userdata Caller-supplied opaque pointer.
+ */
+typedef void (*drcom_neigh_cb_t)(int ifindex,
+								 const struct in6_addr *addr,
+								 bool is_proxy,
+								 int nud_state,
+								 bool removed,
+								 void *userdata);
+
+/**
+ * Open a netlink route socket subscribed to @p groups and register it
+ * with @p event.  Extends drcom_netlink_new() with neighbor-table
+ * notifications: pass RTMGRP_LINK | RTMGRP_NEIGH (rtnetlink groups)
+ * to receive both.
+ *
+ * @param nl        Output handle (free with drcom_netlink_free).
+ * @param event     sd_event loop to attach to.
+ * @param groups    Notification groups to bind (e.g. RTMGRP_LINK|RTMGRP_NEIGH).
+ * @param link_cb   Optional link state change callback.
+ * @param neigh_cb  Optional neighbor change callback.
+ * @param userdata  Opaque pointer passed to the callbacks.
+ * @return 0 on success, negative errno on failure.
+ */
+int drcom_netlink_new_full(drcom_netlink_t **nl,
+						   sd_event *event,
+						   uint32_t groups,
+						   drcom_link_cb_t link_cb,
+						   drcom_neigh_cb_t neigh_cb,
+						   void *userdata);
+
+/**
+ * Install or remove a proxy neighbor entry (NTF_PROXY) for @p addr on
+ * @p ifindex, the `ip -6 neigh replace proxy <addr> dev <if>`
+ * equivalent.  Requires CAP_NET_ADMIN.  Idempotent: adding twice replaces,
+ * removing a missing entry succeeds.
+ *
+ * @return 0 on success, negative errno on failure.
+ */
+int drcom_netlink_neigh_proxy(int ifindex, const struct in6_addr *addr, bool add);
+
+/**
+ * Install or remove a /128 host route for @p addr via @p ifindex
+ * (main table, static protocol, metric 1024).  Requires CAP_NET_ADMIN.
+ * Idempotent like drcom_netlink_neigh_proxy().
+ *
+ * @return 0 on success, negative errno on failure.
+ */
+int drcom_netlink_route_host(int ifindex, const struct in6_addr *addr, bool add);
+
+/**
+ * One-shot dump (RTM_GETNEIGH, family AF_INET6) of the current neighbor
+ * table, invoking @p cb once per entry.  Entries flagged NTF_PROXY are
+ * included and reported via @p is_proxy.  May be called without root.
+ *
+ * @param ifindex Restrict to one interface, 0 for all.
+ * @return 0 on success, negative errno on failure.
+ */
+int drcom_netlink_dump_neigh(int ifindex, drcom_neigh_cb_t cb, void *userdata);
+
+/**
+ * Fetch the first link-local (fe80::/10) address of @p ifname via
+ * RTM_GETADDR.  Works inside network namespaces.
+ *
+ * @return 0 on success (address written to @p out), -ENOENT when the
+ *         interface has no link-local address yet, negative errno on error.
+ */
+int drcom_netlink_get_linklocal(const char *ifname, struct in6_addr *out);
 
 #ifdef __cplusplus
 }
