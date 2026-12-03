@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""End-to-end test for the IPv6Relay feature (requires root + netns).
+
+Topology (three network namespaces; radvd is the "reference router"
+acting as the campus upstream, the mock Drcom server provides the
+authentication so the relay's ONLINE gating is exercised for real):
+
+    netns "up"  [radvd + mock drcom server]        netns "host"
+      wan-up  <----veth---->  wan-rtr  (daemon)  lan-rtr <----veth----> lan-host
+    2001:db8:1:2::1/64 + 10.0.12.1/24            accept_ra=1 (end host)
+
+Asserts:
+  1. the router's WAN SLAACs an address from radvd (accept_ra=2);
+  2. the host SLAACs an address in the same /64 from the re-originated RA
+     and installs a default route through the router;
+  3. the daemon installed the /128 host route via the LAN;
+  4. upstream ping to the host resolves through the NTF_PROXY entry
+     (neighbor table on "up" shows the router's WAN MAC);
+  5. host -> upstream ping works (kernel forwarding both ways);
+  6. SIGTERM withdraws: the host loses its default route (lifetime-0 RA).
+
+Run: sudo python3 tests/e2e/ipv6_relay.py /path/to/jlu-drcom-authd
+"""
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PREFIX = "2001:db8:1:2::"
+UP4 = "10.0.12.1/24"
+PORT = 61440
+
+
+def run(cmd, check=True, timeout=30):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(
+            f"command failed: {' '.join(cmd)}\nstdout: {r.stdout}\nstderr: {r.stderr}")
+    return r.stdout
+
+
+def ns(nsname, *cmd, check=True, timeout=30):
+    return run(["ip", "netns", "exec", nsname] + list(cmd), check=check, timeout=timeout)
+
+
+def wait_until(fn, timeout, interval=0.5, desc=""):
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as exc:  # noqa: BLE001 - polling helper
+            last = exc
+        time.sleep(interval)
+    raise RuntimeError(f"timeout after {timeout}s waiting for {desc or fn}: {last}")
+
+
+class Rig:
+    """Namespaces, veths, radvd and process lifecycle."""
+
+    def __init__(self, daemon_path):
+        self.daemon_path = daemon_path
+        self.radvd = None
+        self.mock = None
+        self.daemon = None
+        self.tmp = tempfile.mkdtemp(prefix="drcom-ipv6-e2e-")
+        self.radvd_conf = os.path.join(self.tmp, "radvd.conf")
+        self.daemon_conf = os.path.join(self.tmp, "daemon.conf")
+
+    def setup(self):
+        for name in ("up", "rtr", "host"):
+            run(["ip", "netns", "add", name])
+            ns(name, "ip", "link", "set", "lo", "up")
+
+        run(["ip", "link", "add", "wan-up", "type", "veth", "peer", "name", "wan-rtr"])
+        run(["ip", "link", "add", "lan-rtr", "type", "veth", "peer", "name", "lan-host"])
+        for nsname, dev in (("up", "wan-up"), ("rtr", "wan-rtr"),
+                            ("rtr", "lan-rtr"), ("host", "lan-host")):
+            ns(nsname, "ip", "link", "set", "dev", dev, "up")
+        run(["ip", "link", "set", "wan-up", "netns", "up"])
+        run(["ip", "link", "set", "wan-rtr", "netns", "rtr"])
+        run(["ip", "link", "set", "lan-rtr", "netns", "rtr"])
+        run(["ip", "link", "set", "lan-host", "netns", "host"])
+
+        # Upstream side: campus router address + IPv4 for the Drcom auth UDP.
+        ns("up", "ip", "-6", "addr", "add", f"{PREFIX}1/64", "dev", "wan-up")
+        ns("up", "ip", "-4", "addr", "add", UP4, "dev", "wan-up")
+
+        # Router side: forwarding, RA processing on the WAN, kernel proxy NDP.
+        ns("rtr", "sysctl", "-q", "-w", "net.ipv6.conf.all.forwarding=1")
+        ns("rtr", "sysctl", "-q", "-w", "net.ipv6.conf.all.proxy_ndp=1")
+        ns("rtr", "sysctl", "-q", "-w", "net.ipv6.conf.wan-rtr.accept_ra=2")
+        ns("rtr", "ip", "-4", "addr", "add", "10.0.12.2/24", "dev", "wan-rtr")
+        # Downstream stays an end-host (default accept_ra=1, forwarding=0).
+
+        # Reference upstream router software: radvd in the "up" namespace.
+        with open(self.radvd_conf, "w") as fp:
+            fp.write(f"""interface wan-up
+{{
+\tAdvSendAdvert on;
+\tMinRtrAdvInterval 3;
+\tMaxRtrAdvInterval 8;
+\tAdvDefaultLifetime 30;
+\tprefix {PREFIX}/64
+\t{{
+\t\tAdvOnLink on;
+\t\tAdvAutonomous on;
+\t\tAdvValidLifetime 300;
+\t\tAdvPreferredLifetime 150;
+\t}};
+}};
+""")
+        self.radvd = subprocess.Popen(
+            ["ip", "netns", "exec", "up", "radvd", "--nodetach",
+             "-C", self.radvd_conf, "-p", os.path.join(self.tmp, "radvd.pid")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        # Mock Drcom server in "up" so the ONLINE gating is real.
+        self.mock = subprocess.Popen(
+            ["ip", "netns", "exec", "up", sys.executable,
+             os.path.join(HERE, "mock_server.py"), str(PORT)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env={**os.environ, "DRCOM_MOCK_BIND": "0.0.0.0"})
+
+        # Wait for the upstream RA to be flowing (rtr WAN SLAAC).
+        wait_until(lambda: "2001:db8:1:2:" in ns(
+            "rtr", "ip", "-6", "addr", "show", "dev", "wan-rtr", check=False),
+            timeout=20, desc="router WAN SLAAC")
+
+        # The daemon under test, in the router namespace.
+        with open(self.daemon_conf, "w") as fp:
+            fp.write(f"""[Authentication]
+Username = e2euser
+Password = e2epass
+
+[Network]
+Server = 10.0.12.1
+Port = {PORT}
+Interface = wan-rtr
+
+[Daemon]
+KeepAliveSec = 2
+RecvTimeoutMs = 2000
+LogLevel = debug
+Foreground = true
+
+[IPv6Relay]
+Enabled = true
+UpstreamIface = wan-rtr
+DownstreamIface = lan-rtr
+MaxRtrAdvIntervalSec = 8
+AddressTtlSec = 90
+""")
+        self.daemon = subprocess.Popen(
+            ["ip", "netns", "exec", "rtr", self.daemon_path,
+             "-c", self.daemon_conf, "-f"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        wait_until(lambda: b"login successful" in self.daemon_log(),
+                   timeout=15, desc="daemon login")
+
+    def daemon_log(self):
+        """Accumulated (non-blocking) stdout+stderr of the daemon."""
+        try:
+            import fcntl
+            fd = self.daemon.stdout.fileno()
+            fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+            chunk = self.daemon.stdout.read() or b""
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl)
+            self._log = (getattr(self, "_log", b"")) + chunk
+        except (BlockingIOError, ValueError, OSError):
+            pass
+        return getattr(self, "_log", b"")
+
+    def teardown(self):
+        for proc in (self.daemon, self.radvd, self.mock):
+            if proc and proc.poll() is None:
+                proc.terminate()
+        for proc in (self.daemon, self.radvd, self.mock):
+            if proc:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        for name in ("up", "rtr", "host"):
+            run(["ip", "netns", "del", name], check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+
+def host_global_addr():
+    out = ns("host", "ip", "-6", "addr", "show", "dev", "lan-host", check=False)
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("inet6 " + PREFIX) and "scope global" in line:
+            return line.split()[1].split("/")[0]
+    return None
+
+
+def main(daemon_path):
+    if not os.path.exists(daemon_path):
+        print(f"daemon not found: {daemon_path}", file=sys.stderr)
+        return 1
+    if os.geteuid() != 0:
+        print("SKIP: ipv6 relay e2e needs root + netns (CI runs it under sudo)")
+        return 0
+    if shutil.which("radvd") is None:
+        print("SKIP: radvd not installed (CI installs it)")
+        return 0
+
+    rig = Rig(daemon_path)
+    try:
+        rig.setup()
+        print("[ipv6-e2e] topology up, daemon authenticated", flush=True)
+
+        # 2. host SLAAC from the re-originated RA + default route via router.
+        addr = wait_until(host_global_addr, timeout=30, desc="host SLAAC address")
+        print(f"[ipv6-e2e] host address: {addr}", flush=True)
+        wait_until(lambda: "default via" in ns(
+            "host", "ip", "-6", "route", "show", "default", check=False),
+            timeout=10, desc="host default route")
+
+        # 3. /128 host route installed via the LAN: a route lookup for the
+        # host address must resolve through lan-rtr, not the WAN /64.
+        wait_until(lambda: "lan-rtr" in ns(
+            "rtr", "ip", "-6", "route", "show", addr, check=False),
+            timeout=10, desc="/128 host route")
+
+        # 4. upstream -> host resolves via the NTF_PROXY entry.
+        ns("up", "ping", "-6", "-c", "2", "-W", "3", addr)
+        neigh = ns("up", "ip", "-6", "neigh", "show", "dev", "wan-up", check=False)
+        rtr_mac = ns("rtr", "ip", "link", "show", "wan-rtr").split("ether ")[1].split()[0]
+        assert rtr_mac in neigh, f"upstream neighbor entry lacks router MAC {rtr_mac}: {neigh}"
+        print(f"[ipv6-e2e] upstream NS proxied to router MAC {rtr_mac}", flush=True)
+
+        # 5. host -> upstream (kernel forwarding both ways).
+        ns("host", "ping", "-6", "-c", "2", "-W", "3", f"{PREFIX}1")
+
+        # 6. withdraw: SIGTERM sends the lifetime-0 RA, host drops the default.
+        rig.daemon.send_signal(signal.SIGTERM)
+        rig.daemon.wait(timeout=10)
+        wait_until(lambda: "default via" not in ns(
+            "host", "ip", "-6", "route", "show", "default", check=False),
+            timeout=15, desc="host default route withdrawn")
+
+        print("[ipv6-e2e] PASS: RA relay, NDP proxy, both-way pings, withdraw",
+              flush=True)
+        return 0
+    finally:
+        rig.teardown()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("usage: ipv6_relay.py /path/to/jlu-drcom-authd", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(main(sys.argv[1]))

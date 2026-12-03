@@ -12,6 +12,7 @@ Logs every received packet (hex) and the response sent.
 """
 
 import hashlib
+import os
 import socket
 import struct
 import sys
@@ -35,8 +36,11 @@ def checksum(data: bytes) -> bytes:
 def main(port: int) -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("127.0.0.1", port))
-    print(f"[mock] listening on 127.0.0.1:{port}", flush=True)
+    # The IPv6 relay e2e runs the mock inside a network namespace and
+    # needs it reachable over a veth address, not just loopback.
+    bind_host = os.environ.get("DRCOM_MOCK_BIND", "127.0.0.1")
+    sock.bind((bind_host, port))
+    print(f"[mock] listening on {bind_host}:{port}", flush=True)
 
     # Pre-agreed test fixture.  These MUST match what the test config gives
     # the client.

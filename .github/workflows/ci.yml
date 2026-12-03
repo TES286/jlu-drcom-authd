@@ -8,6 +8,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [master, main]
     tags: ['v*']
@@ -60,7 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential meson ninja-build pkg-config \
-            libsystemd-dev python3
+            libsystemd-dev python3 radvd
 
       - name: Configure
         run: |
@@ -77,6 +78,10 @@ jobs:
 
       - name: Run E2E test
         run: meson test -C build --print-errorlogs --suite=e2e
+
+      - name: Run IPv6 relay E2E test (netns + radvd)
+        run: |
+          sudo python3 tests/e2e/ipv6_relay.py build/src/jlu-drcom-authd
 
       - uses: actions/setup-java@v4
         with:
