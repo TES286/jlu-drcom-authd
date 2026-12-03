@@ -17,6 +17,7 @@
 #include "authd.h"
 #include "cpufeatures.h"
 #include "log.h"
+#include "ndp.h"
 #include "protocol.h"
 #include "util.h"
 
@@ -142,6 +143,14 @@ static int setup_signals(sd_event *e)
 	return 0;
 }
 
+/* Gate the IPv6 relay on the drcom authentication state: the relay
+ * advertises only while authenticated and withdraws otherwise. */
+static void on_auth_state(void *userdata, drcom_state_t state)
+{
+	drcom_ndp_t *ndp = userdata;
+	drcom_ndp_set_enabled(ndp, state == DRCOM_STATE_ONLINE);
+}
+
 int main(int argc, char **argv)
 {
 	int r = parse_args(argc, argv);
@@ -243,10 +252,33 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	/* Construct the IPv6 relay (if configured) before starting the auth
+	 * state machine, so the ONLINE transition drives its enable.  A relay
+	 * failure never blocks authentication. */
+	drcom_ndp_t *ndp = NULL;
+	if (conf.ipv6_relay_enabled) {
+		ndp = drcom_ndp_new(&conf, event);
+		if (!ndp) {
+			drcom_log_err("ipv6 relay init failed; continuing without relay");
+		} else {
+			int rr = drcom_ndp_start(ndp);
+			if (rr < 0) {
+				drcom_log_err("ipv6 relay start failed: %s; continuing "
+							  "without relay",
+							  strerror(-rr));
+				drcom_ndp_free(ndp);
+				ndp = NULL;
+			} else {
+				drcom_authd_set_status_cb(a, on_auth_state, ndp);
+			}
+		}
+	}
+
 	r = drcom_authd_start(a);
 	if (r < 0) {
 		drcom_log_err("startup failed: %s", strerror(-r));
 		drcom_authd_free(a);
+		drcom_ndp_free(ndp);
 		sd_event_unref(event);
 		return 1;
 	}
@@ -266,6 +298,10 @@ int main(int argc, char **argv)
 
 	drcom_authd_stop(a);
 	drcom_authd_free(a);
+	if (ndp) {
+		drcom_log_info("ipv6 %s", drcom_ndp_status(ndp));
+		drcom_ndp_free(ndp);
+	}
 	(void)sd_notify(0, "STOPPING=1");
 	sd_event_unref(event);
 	drcom_log_info("exiting");

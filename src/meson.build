@@ -15,6 +15,7 @@ lib_sources = files(
     'crypto.c',
     'dns.c',
     'icmp6.c',
+    'ndp.c',
     'protocol.c',
     'appconf.c',
     'network.c',
