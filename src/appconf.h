@@ -59,6 +59,24 @@ typedef struct {
 	unsigned max_keepalive_fails; /* default 5; 0 = never exit */
 	int log_level;				  /* drcom_log_level_t */
 	int foreground;				  /* 1 = do not call daemon(3) */
+
+	/* [IPv6Relay] — same-/64 RA relay + NDP proxy; see docs/ipv6-relay.md */
+	int ipv6_relay_enabled; /* default 0 */
+	/** Upstream (WAN) interface; empty = Network.Interface. */
+	char ipv6_upstream_iface[DRCOM_IFACE_MAX];
+	/** Downstream (LAN) interface; required when enabled. */
+	char ipv6_downstream_iface[DRCOM_IFACE_MAX];
+	/** MaxRtrAdvInterval for our downstream RAs, 4..1800 (RFC 4861 6.2.1). */
+	unsigned ra_max_interval_sec; /* default 600 */
+	/** Router lifetime advertised downstream; 0 = copy the upstream value
+	 *  (capped at 9000 s), else fixed override >= MaxRtrAdvInterval. */
+	unsigned router_lifetime_sec; /* default 0 */
+	/** Liveness TTL of learned downstream addresses, seconds. */
+	unsigned address_ttl_sec; /* default 3600 */
+	/** Cap on learned addresses (the kernel proxy/route state budget). */
+	unsigned max_addresses; /* default 4096 */
+	/** Relay the upstream MTU option. */
+	int relay_mtu; /* default 1 */
 } drcom_appconf_t;
 
 /** Reset to defaults. */

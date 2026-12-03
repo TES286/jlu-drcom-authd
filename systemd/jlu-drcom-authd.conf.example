@@ -46,3 +46,27 @@ MaxKeepaliveFails = 5
 LogLevel = info
 # Stay in foreground (auto-set under systemd).  Set to true for debugging.
 Foreground = false
+
+[IPv6Relay]
+# Same-/64 IPv6 relay: re-originate upstream Router Advertisements on the
+# downstream interface (hosts SLAAC addresses from the campus /64) and
+# proxy Neighbor Discovery so upstream can resolve downstream hosts.
+# Requires: net.ipv6.conf.all.forwarding=1, accept_ra=2 on the upstream
+# interface, and the sysctl.d snippet shipped with the package
+# (net.ipv6.conf.all.proxy_ndp=1).  See docs/ipv6-relay.md.
+# Enabled = true
+# Upstream (WAN) interface; empty = the [Network] Interface.
+# UpstreamIface = eth0
+# Downstream (LAN) interface; required when Enabled.
+DownstreamIface = br0
+# Periodic safety RA interval, 4..1800 (RFC 4861 MaxRtrAdvInterval).
+# MaxRtrAdvIntervalSec = 600
+# Router lifetime advertised downstream: 0 = copy the upstream value
+# (capped at 9000), else a fixed override of MaxRtrAdvIntervalSec..9000.
+# RouterLifetimeSec = 0
+# Liveness TTL of learned downstream addresses, seconds (>= 60).
+# AddressTtlSec = 3600
+# Cap on learned addresses (kernel proxy/route state budget, >= 16).
+# MaxAddresses = 4096
+# Relay the upstream MTU option in re-originated RAs.
+# RelayMtu = true

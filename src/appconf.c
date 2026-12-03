@@ -80,6 +80,18 @@ static int parse_mac(const char *v, uint8_t out[6])
 	return 0;
 }
 
+/** Parse true/false/yes/no/1/0 (systemd-style booleans). */
+static int parse_bool(const char *v, int *out)
+{
+	if (strcmp(v, "true") == 0 || strcmp(v, "yes") == 0 || strcmp(v, "1") == 0)
+		*out = 1;
+	else if (strcmp(v, "false") == 0 || strcmp(v, "no") == 0 || strcmp(v, "0") == 0)
+		*out = 0;
+	else
+		return -EINVAL;
+	return 0;
+}
+
 void drcom_appconf_defaults(drcom_appconf_t *c)
 {
 	*c = (drcom_appconf_t){0};
@@ -90,6 +102,13 @@ void drcom_appconf_defaults(drcom_appconf_t *c)
 	c->max_keepalive_fails = 5;
 	c->log_level = DRCOM_LOG_LEVEL_INFO;
 	c->foreground = 0;
+	/* [IPv6Relay] defaults (feature disabled by default). */
+	c->ipv6_relay_enabled = 0;
+	c->ra_max_interval_sec = 600; /* RFC 4861 MaxRtrAdvInterval default */
+	c->router_lifetime_sec = 0;	  /* copy upstream, capped at 9000 */
+	c->address_ttl_sec = 3600;
+	c->max_addresses = 4096;
+	c->relay_mtu = 1;
 	strncat(c->server, "auth.jlu.edu.cn", sizeof(c->server) - 1);
 	/* hostname stays empty: resolved from uname() at runtime. */
 }
@@ -220,6 +239,68 @@ int drcom_appconf_set(drcom_appconf_t *c,
 				c->foreground = 0;
 			else
 				return set_err(errbuf, errbuf_sz, "invalid Foreground: %s", value);
+			return 0;
+		}
+	} else if (strcmp(section, "IPv6Relay") == 0) {
+		if (strcmp(key, "Enabled") == 0) {
+			int v;
+			int r = parse_bool(value, &v);
+			if (r < 0)
+				return set_err(errbuf, errbuf_sz, "invalid Enabled: %s", value);
+			c->ipv6_relay_enabled = v;
+			return 0;
+		}
+		if (strcmp(key, "UpstreamIface") == 0)
+			return copy_str(c->ipv6_upstream_iface, sizeof(c->ipv6_upstream_iface), value)
+					   ? set_err(errbuf, errbuf_sz, "upstream interface name too long")
+					   : 0;
+		if (strcmp(key, "DownstreamIface") == 0)
+			return copy_str(
+					   c->ipv6_downstream_iface, sizeof(c->ipv6_downstream_iface), value)
+					   ? set_err(errbuf, errbuf_sz, "downstream interface name too long")
+					   : 0;
+		if (strcmp(key, "MaxRtrAdvIntervalSec") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || v < 4 || v > 1800)
+				return set_err(
+					errbuf, errbuf_sz, "MaxRtrAdvIntervalSec must be 4..1800: %s", value);
+			c->ra_max_interval_sec = v;
+			return 0;
+		}
+		if (strcmp(key, "RouterLifetimeSec") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || v > 9000)
+				return set_err(
+					errbuf, errbuf_sz, "RouterLifetimeSec must be 0..9000: %s", value);
+			c->router_lifetime_sec = v;
+			return 0;
+		}
+		if (strcmp(key, "AddressTtlSec") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || v < 60)
+				return set_err(
+					errbuf, errbuf_sz, "AddressTtlSec must be >= 60: %s", value);
+			c->address_ttl_sec = v;
+			return 0;
+		}
+		if (strcmp(key, "MaxAddresses") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || v < 16)
+				return set_err(
+					errbuf, errbuf_sz, "MaxAddresses must be >= 16: %s", value);
+			c->max_addresses = v;
+			return 0;
+		}
+		if (strcmp(key, "RelayMtu") == 0) {
+			int v;
+			int r = parse_bool(value, &v);
+			if (r < 0)
+				return set_err(errbuf, errbuf_sz, "invalid RelayMtu: %s", value);
+			c->relay_mtu = v;
 			return 0;
 		}
 	}
@@ -432,6 +513,30 @@ int drcom_appconf_validate(const drcom_appconf_t *c, char *errbuf, size_t errbuf
 	if (c->restart_backoff_sec == 0)
 		return set_err(errbuf, errbuf_sz, "RestartBackoffSec must be > 0");
 	/* max_keepalive_fails == 0 means "never exit" — allowed. */
+
+	/* IPv6Relay. */
+	if (c->ipv6_relay_enabled) {
+		if (c->ipv6_downstream_iface[0] == 0)
+			return set_err(
+				errbuf, errbuf_sz, "IPv6Relay.Enabled requires DownstreamIface");
+		uint8_t mac[6];
+		if (drcom_get_mac(c->ipv6_downstream_iface, mac) < 0)
+			return set_err(errbuf,
+						   errbuf_sz,
+						   "DownstreamIface '%s' not found or has no MAC",
+						   c->ipv6_downstream_iface);
+		const char *upstream =
+			c->ipv6_upstream_iface[0] ? c->ipv6_upstream_iface : c->interface;
+		if (upstream[0] && strcmp(upstream, c->ipv6_downstream_iface) == 0)
+			return set_err(
+				errbuf, errbuf_sz, "UpstreamIface and DownstreamIface must differ");
+		if (c->router_lifetime_sec != 0 &&
+			(c->router_lifetime_sec < c->ra_max_interval_sec ||
+			 c->router_lifetime_sec > 9000))
+			return set_err(errbuf,
+						   errbuf_sz,
+						   "RouterLifetimeSec must be 0 or MaxRtrAdvIntervalSec..9000");
+	}
 
 	return 0;
 }

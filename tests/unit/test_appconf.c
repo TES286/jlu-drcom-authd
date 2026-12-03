@@ -268,6 +268,130 @@ static void test_validate_credential_limits(void)
 		  "non-ASCII credentials should be rejected");
 }
 
+static void test_ipv6_relay_defaults(void)
+{
+	drcom_appconf_t c;
+	drcom_appconf_defaults(&c);
+	CHECK(c.ipv6_relay_enabled == 0, "relay should default to disabled");
+	CHECK(c.ra_max_interval_sec == 600, "MaxRtrAdvIntervalSec default 600");
+	CHECK(c.router_lifetime_sec == 0, "RouterLifetimeSec default 0");
+	CHECK(c.address_ttl_sec == 3600, "AddressTtlSec default 3600");
+	CHECK(c.max_addresses == 4096, "MaxAddresses default 4096");
+	CHECK(c.relay_mtu == 1, "RelayMtu default true");
+	CHECK(c.ipv6_upstream_iface[0] == 0 && c.ipv6_downstream_iface[0] == 0,
+		  "relay interfaces default empty");
+}
+
+static void test_ipv6_relay_parse(void)
+{
+	const char *path = "/tmp/drcom_test_relay.conf";
+	write_tmp(path,
+			  "[IPv6Relay]\n"
+			  "Enabled = true\n"
+			  "UpstreamIface = eth0\n"
+			  "DownstreamIface = br0\n"
+			  "MaxRtrAdvIntervalSec = 300\n"
+			  "RouterLifetimeSec = 900\n"
+			  "AddressTtlSec = 7200\n"
+			  "MaxAddresses = 1024\n"
+			  "RelayMtu = false\n");
+
+	drcom_appconf_t c;
+	drcom_appconf_defaults(&c);
+	char err[256] = "";
+	int r = drcom_appconf_load(&c, path, err, sizeof(err));
+	CHECK(r == 0, "load failed: %s", err);
+	CHECK(c.ipv6_relay_enabled == 1, "relay not enabled");
+	CHECK(strcmp(c.ipv6_upstream_iface, "eth0") == 0,
+		  "upstream wrong: %s",
+		  c.ipv6_upstream_iface);
+	CHECK(strcmp(c.ipv6_downstream_iface, "br0") == 0,
+		  "downstream wrong: %s",
+		  c.ipv6_downstream_iface);
+	CHECK(c.ra_max_interval_sec == 300, "max interval wrong");
+	CHECK(c.router_lifetime_sec == 900, "router lifetime wrong");
+	CHECK(c.address_ttl_sec == 7200, "address ttl wrong");
+	CHECK(c.max_addresses == 1024, "max addresses wrong");
+	CHECK(c.relay_mtu == 0, "relay_mtu should be false");
+	unlink(path);
+}
+
+static void test_ipv6_relay_invalid_values(void)
+{
+	drcom_appconf_t c;
+	char err[256];
+
+	static const struct {
+		const char *key;
+		const char *val;
+		const char *want;
+	} bad[] = {
+		{"MaxRtrAdvIntervalSec", "2", "4..1800"},
+		{"MaxRtrAdvIntervalSec", "1801", "4..1800"},
+		{"RouterLifetimeSec", "9001", "0..9000"},
+		{"AddressTtlSec", "30", ">= 60"},
+		{"MaxAddresses", "8", ">= 16"},
+		{"Enabled", "maybe", "invalid Enabled"},
+		{"RelayMtu", "perhaps", "invalid RelayMtu"},
+	};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		drcom_appconf_defaults(&c);
+		int r =
+			drcom_appconf_set(&c, "IPv6Relay", bad[i].key, bad[i].val, err, sizeof(err));
+		CHECK(r < 0, "%s = %s should be rejected", bad[i].key, bad[i].val);
+		CHECK(err[0] != 0 && strstr(err, bad[i].want) != NULL,
+			  "error should mention %s: %s",
+			  bad[i].want,
+			  err);
+	}
+}
+
+static void test_ipv6_relay_validate(void)
+{
+	drcom_appconf_t c;
+	char err[256];
+
+	/* Enabled without DownstreamIface is rejected. */
+	drcom_appconf_defaults(&c);
+	strncat(c.username, "user", sizeof(c.username) - 1);
+	strncat(c.password, "pass", sizeof(c.password) - 1);
+	c.mac[0] = 0xaa;
+	c.ipv6_relay_enabled = 1;
+	int r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "enabled relay without DownstreamIface should fail");
+	CHECK(strstr(err, "DownstreamIface") != NULL,
+		  "error mentions DownstreamIface: %s",
+		  err);
+
+	/* Disabled relay skips all checks. */
+	c.ipv6_relay_enabled = 0;
+	CHECK(drcom_appconf_validate(&c, err, sizeof(err)) == 0,
+		  "disabled relay with no DownstreamIface should pass");
+
+	/* Same effective interface both sides is rejected. */
+	c.ipv6_relay_enabled = 1;
+	strncat(c.ipv6_downstream_iface, "lo", sizeof(c.ipv6_downstream_iface) - 1);
+	strncat(c.interface, "lo", sizeof(c.interface) - 1);
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "upstream == downstream should fail");
+	CHECK(strstr(err, "differ") != NULL, "error mentions must differ: %s", err);
+
+	/* RouterLifetimeSec below MaxRtrAdvIntervalSec is rejected. */
+	drcom_appconf_defaults(&c);
+	strncat(c.username, "user", sizeof(c.username) - 1);
+	strncat(c.password, "pass", sizeof(c.password) - 1);
+	c.mac[0] = 0xaa;
+	c.ipv6_relay_enabled = 1;
+	strncat(c.ipv6_downstream_iface, "lo", sizeof(c.ipv6_downstream_iface) - 1);
+	c.router_lifetime_sec = 100;
+	c.ra_max_interval_sec = 300;
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "RouterLifetimeSec < MaxRtrAdvIntervalSec should fail");
+	CHECK(strstr(err, "RouterLifetimeSec") != NULL,
+		  "error mentions RouterLifetimeSec: %s",
+		  err);
+}
+
 int main(void)
 {
 	test_defaults();
@@ -283,6 +407,10 @@ int main(void)
 	test_validate_max_keepalive_fails();
 	test_validate_timing_zero();
 	test_validate_credential_limits();
+	test_ipv6_relay_defaults();
+	test_ipv6_relay_parse();
+	test_ipv6_relay_invalid_values();
+	test_ipv6_relay_validate();
 
 	if (failures == 0) {
 		printf("test_appconf: PASS\n");
