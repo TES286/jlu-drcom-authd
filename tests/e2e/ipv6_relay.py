@@ -73,8 +73,12 @@ class Rig:
         self.daemon = None
         self.tcpdump = None
         self.lan_tcpdump = None
+        self.rtr_wan_tcpdump = None
+        self.rtr_lan_tcpdump = None
         self.tcpdump_file = None
         self.lan_tcpdump_file = None
+        self.rtr_wan_tcpdump_file = None
+        self.rtr_lan_tcpdump_file = None
         self.tmp = tempfile.mkdtemp(prefix="drcom-ipv6-e2e-")
         self.radvd_conf = os.path.join(self.tmp, "radvd.conf")
         self.daemon_conf = os.path.join(self.tmp, "daemon.conf")
@@ -172,6 +176,16 @@ class Rig:
                 ["ip", "netns", "exec", "host", "tcpdump", "-n", "-l",
                  "-i", "lan-host", "icmp6"],
                 stdout=open(self.lan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
+            self.rtr_wan_tcpdump_file = os.path.join(self.tmp, "rtr-wan.tcpdump")
+            self.rtr_wan_tcpdump = subprocess.Popen(
+                ["ip", "netns", "exec", "rtr", "tcpdump", "-n", "-l",
+                 "-i", "wan-rtr", "icmp6"],
+                stdout=open(self.rtr_wan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
+            self.rtr_lan_tcpdump_file = os.path.join(self.tmp, "rtr-lan.tcpdump")
+            self.rtr_lan_tcpdump = subprocess.Popen(
+                ["ip", "netns", "exec", "rtr", "tcpdump", "-n", "-l",
+                 "-i", "lan-rtr", "icmp6"],
+                stdout=open(self.rtr_lan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
         else:
             print("(tcpdump not available; no capture)", flush=True)
 
@@ -228,10 +242,12 @@ AddressTtlSec = 90
         return getattr(self, "_log", b"")
 
     def teardown(self):
-        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump, self.lan_tcpdump):
+        procs = (self.daemon, self.radvd, self.mock, self.tcpdump, self.lan_tcpdump,
+                 self.rtr_wan_tcpdump, self.rtr_lan_tcpdump)
+        for proc in procs:
             if proc and proc.poll() is None:
                 proc.terminate()
-        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump, self.lan_tcpdump):
+        for proc in procs:
             if proc:
                 try:
                     proc.wait(timeout=5)
@@ -286,11 +302,14 @@ def dump_debug(rig):
             with open(rig.tcpdump_file) as fp:
                 sys.stderr.write(fp.read())
             sys.stderr.flush()
-        if rig.lan_tcpdump_file and os.path.exists(rig.lan_tcpdump_file):
-            print("---- tcpdump (host:lan-host icmp6) ----", file=sys.stderr)
-            with open(rig.lan_tcpdump_file) as fp:
-                sys.stderr.write(fp.read())
-            sys.stderr.flush()
+        for fname, label in ((rig.lan_tcpdump_file, "host:lan-host icmp6"),
+                            (rig.rtr_wan_tcpdump_file, "rtr:wan-rtr icmp6"),
+                            (rig.rtr_lan_tcpdump_file, "rtr:lan-rtr icmp6")):
+            if fname and os.path.exists(fname):
+                print(f"---- tcpdump ({label}) ----", file=sys.stderr)
+                with open(fname) as fp:
+                    sys.stderr.write(fp.read())
+                sys.stderr.flush()
     except Exception as exc:  # noqa: BLE001 - best effort diagnostics
         print(f"(debug dump failed: {exc})", file=sys.stderr)
 

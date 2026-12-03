@@ -706,14 +706,20 @@ static int on_down_icmp(sd_event_source *s, int fd, uint32_t revents, void *user
 /** Upstream raw socket: RA (relay) and NA (probe confirmations). */
 static void handle_up_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
 {
-	if (rx->hop_limit != DRCOM_ND_HOPLIMIT)
+	if (rx->hop_limit != DRCOM_ND_HOPLIMIT) {
+		drcom_log_debug("ipv6 relay: upstream ICMPv6 type %u dropped: hop limit %d",
+						rx->msg_len ? rx->msg[0] : 0,
+						rx->hop_limit);
 		return; /* RFC 4861 6.1.2 */
+	}
 	if (rx->msg_len < 1)
 		return;
 
 	if (rx->msg[0] == DRCOM_ICMP6_ROUTER_ADVERT) {
-		if (!IN6_IS_ADDR_LINKLOCAL(&rx->src))
+		if (!IN6_IS_ADDR_LINKLOCAL(&rx->src)) {
+			drcom_log_debug("ipv6 relay: upstream RA dropped: source not link-local");
 			return; /* RFC 4861 6.1.2 */
+		}
 
 		drcom_icmp6_ra_info_t ra;
 		int r = drcom_icmp6_parse_ra(rx->msg, rx->msg_len, &ra);

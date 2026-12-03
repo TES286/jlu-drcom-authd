@@ -554,19 +554,29 @@ int drcom_netlink_get_linklocal(const char *ifname, struct in6_addr *out)
 			if (ifa->ifa_family != AF_INET6 || ifa->ifa_index != idx)
 				continue;
 
-			struct in6_addr addr;
+			/* IPv6 dumps carry the address in IFA_ADDRESS (IFA_LOCAL
+			 * appears for IPv4 / point-to-point links), so accept
+			 * either, preferring IFA_LOCAL. */
+			struct in6_addr local = {0}, address = {0};
+			bool have_local = false, have_address = false;
 			const struct rtattr *rta = (const struct rtattr *)IFA_RTA(ifa);
 			size_t remaining = IFA_PAYLOAD(nh);
 			for (; RTA_OK(rta, remaining); rta = RTA_NEXT(rta, remaining)) {
-				if (rta->rta_type != IFA_LOCAL || RTA_PAYLOAD(rta) != sizeof(addr))
+				if (RTA_PAYLOAD(rta) != sizeof(local))
 					continue;
-				memcpy(&addr, RTA_DATA(rta), sizeof(addr));
-				if (IN6_IS_ADDR_LINKLOCAL(&addr)) {
-					memcpy(out, &addr, sizeof(addr));
-					rc = 0;
-					found = true;
-					break;
+				if (rta->rta_type == IFA_LOCAL) {
+					memcpy(&local, RTA_DATA(rta), sizeof(local));
+					have_local = true;
+				} else if (rta->rta_type == IFA_ADDRESS) {
+					memcpy(&address, RTA_DATA(rta), sizeof(address));
+					have_address = true;
 				}
+			}
+			struct in6_addr candidate = have_local ? local : address;
+			if ((have_local || have_address) && IN6_IS_ADDR_LINKLOCAL(&candidate)) {
+				memcpy(out, &candidate, sizeof(candidate));
+				rc = 0;
+				found = true;
 			}
 			if (found)
 				break;
