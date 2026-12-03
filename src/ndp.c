@@ -1102,12 +1102,11 @@ static int open_icmp6_socket(const char *ifname,
 	}
 	return fd;
 
-fail:
-	{
-		int e = errno;
-		close(fd);
-		return -e;
-	}
+fail: {
+	int e = errno;
+	close(fd);
+	return -e;
+}
 }
 
 static int open_tap_socket(int ifindex)
@@ -1134,12 +1133,11 @@ static int open_tap_socket(int ifindex)
 		goto fail;
 	return fd;
 
-fail:
-	{
-		int e = errno;
-		close(fd);
-		return -e;
-	}
+fail: {
+	int e = errno;
+	close(fd);
+	return -e;
+}
 }
 
 /* ---- sysctl sanity check (warnings only; the sysctl.d snippet applies) ---- */
