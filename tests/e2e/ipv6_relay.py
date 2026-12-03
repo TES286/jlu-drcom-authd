@@ -183,6 +183,8 @@ Password = e2epass
 Server = 10.0.12.1
 Port = {PORT}
 Interface = wan-rtr
+MAC = de:ad:be:ef:00:01
+Hostname = e2e-host
 
 [Daemon]
 KeepAliveSec = 2
