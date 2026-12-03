@@ -99,7 +99,25 @@ authentication inline on a keepalive failure (see
   logs and ignores it.  A real reload would need to re-read config,
   tear down the existing session (logout), and start a new one -
   equivalent to a `systemctl restart`, which is already cheap.
-* **Capabilities.** The daemon does not need any capabilities
-  (`CapabilityBoundingSet=` is empty in the unit file).  It binds to
-  ephemeral ports and connects to the auth server on port 61440
-  (>= 1024, no privilege needed).
+* **Capabilities beyond the relay.** Authentication itself needs no
+  capabilities (ephemeral ports, server on 61440 >= 1024).  The unit's
+  bounding set requests `CAP_NET_ADMIN CAP_NET_RAW` solely for the
+  optional IPv6Relay feature (raw ICMPv6 + AF_PACKET sockets,
+  rtnetlink NTF_PROXY/ /128-route programming); the feature degrades
+  gracefully (auth continues) when they are unavailable.
+
+## Why is the IPv6 relay split kernel/hybrid?
+
+The same-/64 relay keeps the data plane in the kernel (forwarding plus
+per-host /128 routes) and puts only the control plane in userspace.
+Multicast NS for downstream addresses is answered by the kernel via
+`NTF_PROXY` entries — zero userspace wakeups on the hot path — because
+the kernel also joins each proxied address's solicited-node multicast
+group when the entry is installed.  Userspace handles the two things
+the kernel cannot: unicast NUD probes aimed at downstream globals
+(packets never delivered to the host) and address learning from
+DAD/NS/RS snooping on the LAN.  The L bit is cleared in relayed PIOs
+("no on-link statement") so downstream hosts route everything through
+the router instead of trying to resolve same-/64 destinations on the
+LAN, which the proxy cannot answer scalably.  The full design, including
+the timing rules and the loop guards, is in `docs/ipv6-relay.md`.

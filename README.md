@@ -18,16 +18,28 @@ watchdog, sends structured journal entries, exposes live status via
   watchdog feeding, plus manual `sd_notify("WATCHDOG=1")` between network
   operations to survive slow server replies.
 * **Hardened unit files.** `NoNewPrivileges`, `ProtectSystem=strict`,
-  `MemoryDenyWriteExecute`, `SystemCallFilter=@system-service`, capability
-  bounding set empty, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK`,
-  and a 30 s watchdog.  Both a default instance and a template
-  (`jlu-drcom-authd@<iface>.service`) are provided for multi-interface
-  deployments.
+  `MemoryDenyWriteExecute`, `SystemCallFilter=@system-service`, a
+  capability bounding set limited to `CAP_NET_ADMIN CAP_NET_RAW` (raw
+  ICMPv6 + `AF_PACKET` sockets and rtnetlink programming, needed by
+  the IPv6 relay),
+  `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+  AF_PACKET`, and a 30 s watchdog.  Both a default instance and a
+  template (`jlu-drcom-authd@<iface>.service`) are provided for
+  multi-interface deployments.
 * **Runtime CPU feature detection.** Uses `getauxval(AT_HWCAP)` to probe
   for NEON/ASIMD, CRC32, AES, SHA, PMULL at runtime.  A single generic
   arm64 binary runs on every aarch64 SoC, with the NEON fast path
   dispatched only when the kernel reports `HWCAP_ASIMD`.  No compile-time
   `-march` flags required.
+* **IPv6 relay (RA relay + NDP proxy).**  Optional `IPv6Relay` for
+  campus /64-per-port SLAAC networks: upstream Router Advertisements are
+  re-originated on the downstream interface (L bit cleared, A bit kept,
+  RFC 4389 proxy bit set) so downstream hosts SLAAC addresses from the
+  same /64, while learned addresses get kernel `NTF_PROXY` entries on
+  the WAN plus /128 routes via the LAN and unicast NUD probes are
+  answered from an `AF_PACKET` tap — upstream can resolve every
+  downstream host.  The relay advertises only while the drcom session is
+  ONLINE.  See [`docs/ipv6-relay.md`](docs/ipv6-relay.md).
 * **Link state monitoring.** Subscribes to rtnetlink `RTMGRP_LINK`, closes
   the UDP socket on link-down, and schedules re-authentication on link-up.
   Notifications are handled when the `sd_event` loop is available; a
@@ -138,6 +150,12 @@ Port = 61440
 KeepAliveSec = 20
 LogLevel = info
 Foreground = false
+
+# Optional same-/64 IPv6 relay (see docs/ipv6-relay.md).
+# [IPv6Relay]
+# Enabled = true
+# DownstreamIface = br0
+# UpstreamIface = eth0   # default: the Network Interface
 ```
 
 A `PasswordFile = /path/to/file` (mode `0600`) is preferred over an
@@ -244,6 +262,22 @@ This lets link events initiate recovery without waiting for the next
 keepalive timer. Recovery includes DNS lookup and the authentication
 round-trips; it has no fixed millisecond latency guarantee.
 
+### IPv6 relay
+
+When `IPv6Relay` is enabled, a second engine (`src/ndp.c`) is
+constructed next to the authd state machine and gated on its state
+transitions: it starts learning (DAD/NS/RS snooping on an ALLMULTI
+`AF_PACKET` tap, kernel neighbor notifications and a startup neighbor
+dump) immediately, but only advertises while the session is ONLINE.
+Advertising means re-originating upstream RAs on the downstream
+interface and installing `NTF_PROXY` neighbor entries plus /128 host
+routes for every learned downstream address; withdrawal sends a
+lifetime-0 RA and removes the kernel state. The data plane is pure
+kernel forwarding. The control plane uses four sockets (two raw
+ICMPv6, two `AF_PACKET` with BPF filters) wired into the same
+`sd_event` loop, plus a 1 s tick and an RA jitter timer — see
+[`docs/ipv6-relay.md`](docs/ipv6-relay.md) for the full design.
+
 ### Runtime CPU feature detection
 
 At startup, `drcom_cpufeatures_init()` calls `getauxval(AT_HWCAP)` to
@@ -279,6 +313,9 @@ Located in `tests/unit/`:
   cross-field validation.
 * `test_netlink.c` — `drcom_netlink_query_link()` against `lo` and
   nonexistent interfaces; `drcom_netlink_new/free()` lifecycle.
+* `test_icmp6.c` — ND wire formats: golden RA round-trip, the
+  re-origination policy bytes (SLLA rewrite, L cleared, M/O cleared,
+  RFC 4389 proxy bit), NS/NA/RS builders, malformed-input rejection.
 
 ### End-to-end test
 
@@ -334,6 +371,14 @@ starting a service or changing host configuration:
 meson install -C build --destdir "$PWD/build/stage"
 python3 tests/regression/install.py build
 ```
+
+A separate root-only end-to-end test (`tests/e2e/ipv6_relay.py`) builds
+three network namespaces, runs radvd as a reference campus router plus
+the mock Drcom server in the upstream namespace, and drives the full
+IPv6 relay chain: WAN SLAAC, host SLAAC from the re-originated RA,
+the /128 route, upstream NS resolution through the proxy entry, pings
+both directions, and the lifetime-0 withdraw on SIGTERM. CI runs it
+under `sudo` on amd64 and arm64; locally it skips when not run as root.
 
 ## Protocol reference
 
