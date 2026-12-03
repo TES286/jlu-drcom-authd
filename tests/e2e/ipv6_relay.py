@@ -226,9 +226,14 @@ def dump_debug(rig):
             print(f"---- {name} (alive={proc.poll() is None}) ----", file=sys.stderr)
             sys.stderr.buffer.write(drain_nonblock(proc))
             sys.stderr.flush()
+        if rig.daemon:
+            print("---- daemon log (accumulated) ----", file=sys.stderr)
+            sys.stderr.buffer.write(rig.daemon_log())
+            sys.stderr.flush()
         for nsname in ("up", "rtr", "host"):
             for cmd in (["ip", "-6", "addr"], ["ip", "-6", "route"],
-                        ["ip", "-6", "neigh"]):
+                        ["ip", "-6", "neigh"], ["ip", "-4", "addr"],
+                        ["ip", "-4", "route"]):
                 out = ns(nsname, *cmd, check=False)
                 print(f"---- {nsname}: {' '.join(cmd)} ----\n{out}", file=sys.stderr)
         for var in ("net.ipv6.conf.all.forwarding", "net.ipv6.conf.all.proxy_ndp",
