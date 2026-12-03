@@ -120,9 +120,14 @@ class Rig:
 }};
 """)
         self.radvd = subprocess.Popen(
-            ["ip", "netns", "exec", "up", "radvd", "--nodetach",
-             "-C", self.radvd_conf, "-p", os.path.join(self.tmp, "radvd.pid")],
+            ["ip", "netns", "exec", "up", "radvd", "--nodaemon", "--debug=2",
+             "--logmethod=stderr_clean", "--config", self.radvd_conf,
+             "--pidfile", os.path.join(self.tmp, "radvd.pid")],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        time.sleep(2)
+        if self.radvd.poll() is not None:
+            out = self.radvd.stdout.read() or b""
+            raise RuntimeError(f"radvd exited early: {out.decode('utf-8', 'replace')}")
 
         # Mock Drcom server in "up" so the ONLINE gating is real.
         self.mock = subprocess.Popen(
@@ -134,7 +139,7 @@ class Rig:
         # Wait for the upstream RA to be flowing (rtr WAN SLAAC).
         wait_until(lambda: "2001:db8:1:2:" in ns(
             "rtr", "ip", "-6", "addr", "show", "dev", "wan-rtr", check=False),
-            timeout=20, desc="router WAN SLAAC")
+            timeout=40, desc="router WAN SLAAC")
 
         # The daemon under test, in the router namespace.
         with open(self.daemon_conf, "w") as fp:
@@ -197,6 +202,43 @@ AddressTtlSec = 90
 
 
 
+def drain_nonblock(proc):
+    """Non-blocking read of whatever the process printed so far."""
+    try:
+        import fcntl
+        fd = proc.stdout.fileno()
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        data = proc.stdout.read() or b""
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl)
+        return data
+    except (BlockingIOError, ValueError, OSError):
+        return b""
+
+
+def dump_debug(rig):
+    """Dump process logs and netns state to stderr for CI diagnosis."""
+    try:
+        for name, proc in (("radvd", rig.radvd), ("mock", rig.mock),
+                            ("daemon", rig.daemon)):
+            if proc is None:
+                continue
+            print(f"---- {name} (alive={proc.poll() is None}) ----", file=sys.stderr)
+            sys.stderr.buffer.write(drain_nonblock(proc))
+            sys.stderr.flush()
+        for nsname in ("up", "rtr", "host"):
+            for cmd in (["ip", "-6", "addr"], ["ip", "-6", "route"],
+                        ["ip", "-6", "neigh"]):
+                out = ns(nsname, *cmd, check=False)
+                print(f"---- {nsname}: {' '.join(cmd)} ----\n{out}", file=sys.stderr)
+        for var in ("net.ipv6.conf.all.forwarding", "net.ipv6.conf.all.proxy_ndp",
+                    "net.ipv6.conf.wan-rtr.accept_ra"):
+            out = ns("rtr", "sysctl", var, check=False)
+            print(f"---- rtr: {var} = {out.strip()}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - best effort diagnostics
+        print(f"(debug dump failed: {exc})", file=sys.stderr)
+
+
 def host_global_addr():
     out = ns("host", "ip", "-6", "addr", "show", "dev", "lan-host", check=False)
     for line in out.splitlines():
@@ -257,14 +299,7 @@ def main(daemon_path):
         return 0
     except Exception as exc:  # noqa: BLE001 - dump context, then re-raise
         print(f"[ipv6-e2e] FAIL: {exc}", file=sys.stderr, flush=True)
-        if rig.daemon:
-            print("---- daemon log ----", file=sys.stderr)
-            sys.stderr.flush()
-            try:
-                os.set_blocking(rig.daemon.stdout.fileno(), True)
-                sys.stderr.buffer.write(rig.daemon_log())
-            except (ValueError, OSError):
-                pass
+        dump_debug(rig)
         raise
     finally:
         rig.teardown()
