@@ -25,7 +25,9 @@ Restart=on-failure
 RestartSec=5s
 
 # Hardening
-CapabilityBoundingSet=
+# CAP_NET_RAW: raw ICMPv6 + AF_PACKET sockets for the IPv6Relay feature;
+# CAP_NET_ADMIN: rtnetlink NTF_PROXY/ /128-route programming.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
@@ -40,8 +42,9 @@ ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectProc=invisible
 ProtectSystem=strict
-# AF_NETLINK is needed for rtnetlink link-state monitoring.
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# AF_NETLINK is needed for rtnetlink link-state monitoring; AF_PACKET for
+# the IPv6Relay's NS taps.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK AF_PACKET
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

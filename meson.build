@@ -89,3 +89,10 @@ install_data(
     install_dir : get_option('sysconfdir') / 'jlu-drcom-authd',
     rename : 'jlu-drcom-authd.conf.example',
 )
+
+# sysctl.d snippet: enables kernel NDP-proxy answering (NTF_PROXY) needed
+# by the IPv6Relay feature.  Applied at boot by systemd-sysctl.
+install_data(
+    'systemd/50-jlu-drcom-authd.conf',
+    install_dir : get_option('sysctldir'),
+)

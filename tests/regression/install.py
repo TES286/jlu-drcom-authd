@@ -27,6 +27,8 @@ def main(build):
         for name in ['jlu-drcom-authd.service', 'jlu-drcom-authd@.service']:
             unit = (stage / paths[name].lstrip('/')).read_text()
             assert '@sbindir@' not in unit, 'Unexpanded executable path'
+            assert 'AF_PACKET' in unit, 'IPv6Relay AF_PACKET missing from RestrictAddressFamilies'
+            assert 'CAP_NET_RAW' in unit, 'IPv6Relay CAP_NET_RAW missing from bounding set'
             command = next(line.split('=', 1)[1] for line in unit.splitlines() if line.startswith('ExecStart='))
             executable = shlex.split(command.rstrip('\\').strip())[0]
             assert executable == paths['jlu-drcom-authd'], (executable, paths['jlu-drcom-authd'])
@@ -34,6 +36,11 @@ def main(build):
             check_unit = root / name
             check_unit.write_text(unit.replace('ExecStart=' + executable, 'ExecStart=' + str(binary)))
             subprocess.run(['systemd-analyze', 'verify', '--man=no', str(check_unit)], check=True)
+
+        # The IPv6Relay sysctl.d snippet must ship with the package.
+        sysctl = stage / paths['50-jlu-drcom-authd.conf'].lstrip('/')
+        assert sysctl.is_file(), 'sysctl.d snippet not installed'
+        assert 'proxy_ndp' in sysctl.read_text(), 'sysctl.d snippet lacks proxy_ndp'
 
         config_dir = root / 'etc/jlu-drcom-authd'
         config_dir.mkdir(parents=True)

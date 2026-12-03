@@ -18,3 +18,10 @@ option(
     value : false,
     description : 'Enable AddressSanitizer (debug builds only)',
 )
+
+option(
+    'sysctldir',
+    type : 'string',
+    value : '/usr/lib/sysctl.d',
+    description : 'Directory for the packaged sysctl.d snippet',
+)
