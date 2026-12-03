@@ -249,7 +249,7 @@ size_t drcom_icmp6_build_ra(uint8_t *out,
 	hdr->cur_hop_limit = ra->cur_hop_limit;
 	hdr->flags = ra->flags;
 	if (opts->clear_managed_other)
-		hdr->flags &= ~(DRCOM_ND_RA_FLAG_MANAGED | DRCOM_ND_RA_FLAG_OTHER);
+		hdr->flags &= (uint8_t) ~(DRCOM_ND_RA_FLAG_MANAGED | DRCOM_ND_RA_FLAG_OTHER);
 	if (opts->set_proxy_flag)
 		hdr->flags |= DRCOM_ND_RA_FLAG_PROXY;
 	hdr->router_lifetime = htons(ra->router_lifetime);
@@ -273,7 +273,7 @@ size_t drcom_icmp6_build_ra(uint8_t *out,
 		pi->prefix_len = ra->prefixes[i].prefix_len;
 		pi->flags = ra->prefixes[i].flags;
 		if (opts->clear_onlink)
-			pi->flags &= ~(uint8_t)DRCOM_ND_OPT_PI_FLAG_ONLINK;
+			pi->flags &= (uint8_t)~DRCOM_ND_OPT_PI_FLAG_ONLINK;
 		pi->valid_lifetime = htonl(ra->prefixes[i].valid_lifetime);
 		pi->preferred_lifetime = htonl(ra->prefixes[i].preferred_lifetime);
 		pi->reserved = 0;
