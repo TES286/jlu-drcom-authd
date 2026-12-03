@@ -82,13 +82,14 @@ class Rig:
 
         run(["ip", "link", "add", "wan-up", "type", "veth", "peer", "name", "wan-rtr"])
         run(["ip", "link", "add", "lan-rtr", "type", "veth", "peer", "name", "lan-host"])
-        for nsname, dev in (("up", "wan-up"), ("rtr", "wan-rtr"),
-                            ("rtr", "lan-rtr"), ("host", "lan-host")):
-            ns(nsname, "ip", "link", "set", "dev", dev, "up")
+        # Move each end into its namespace *before* configuring it there.
         run(["ip", "link", "set", "wan-up", "netns", "up"])
         run(["ip", "link", "set", "wan-rtr", "netns", "rtr"])
         run(["ip", "link", "set", "lan-rtr", "netns", "rtr"])
         run(["ip", "link", "set", "lan-host", "netns", "host"])
+        for nsname, dev in (("up", "wan-up"), ("rtr", "wan-rtr"),
+                            ("rtr", "lan-rtr"), ("host", "lan-host")):
+            ns(nsname, "ip", "link", "set", "dev", dev, "up")
 
         # Upstream side: campus router address + IPv4 for the Drcom auth UDP.
         ns("up", "ip", "-6", "addr", "add", f"{PREFIX}1/64", "dev", "wan-up")
@@ -254,6 +255,17 @@ def main(daemon_path):
         print("[ipv6-e2e] PASS: RA relay, NDP proxy, both-way pings, withdraw",
               flush=True)
         return 0
+    except Exception as exc:  # noqa: BLE001 - dump context, then re-raise
+        print(f"[ipv6-e2e] FAIL: {exc}", file=sys.stderr, flush=True)
+        if rig.daemon:
+            print("---- daemon log ----", file=sys.stderr)
+            sys.stderr.flush()
+            try:
+                os.set_blocking(rig.daemon.stdout.fileno(), True)
+                sys.stderr.buffer.write(rig.daemon_log())
+            except (ValueError, OSError):
+                pass
+        raise
     finally:
         rig.teardown()
 
