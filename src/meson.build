@@ -14,6 +14,7 @@ lib_sources = files(
     'cpufeatures.c',
     'crypto.c',
     'dns.c',
+    'icmp6.c',
     'protocol.c',
     'appconf.c',
     'network.c',
