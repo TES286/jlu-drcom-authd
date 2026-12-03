@@ -72,7 +72,9 @@ class Rig:
         self.mock = None
         self.daemon = None
         self.tcpdump = None
+        self.lan_tcpdump = None
         self.tcpdump_file = None
+        self.lan_tcpdump_file = None
         self.tmp = tempfile.mkdtemp(prefix="drcom-ipv6-e2e-")
         self.radvd_conf = os.path.join(self.tmp, "radvd.conf")
         self.daemon_conf = os.path.join(self.tmp, "daemon.conf")
@@ -165,6 +167,11 @@ class Rig:
                 ["ip", "netns", "exec", "up", "tcpdump", "-n", "-l",
                  "-i", "wan-up", "udp", "port", str(PORT), "or", "icmp"],
                 stdout=open(self.tcpdump_file, "w"), stderr=subprocess.STDOUT)
+            self.lan_tcpdump_file = os.path.join(self.tmp, "host-lan.tcpdump")
+            self.lan_tcpdump = subprocess.Popen(
+                ["ip", "netns", "exec", "host", "tcpdump", "-n", "-l",
+                 "-i", "lan-host", "icmp6"],
+                stdout=open(self.lan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
         else:
             print("(tcpdump not available; no capture)", flush=True)
 
@@ -221,10 +228,10 @@ AddressTtlSec = 90
         return getattr(self, "_log", b"")
 
     def teardown(self):
-        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump):
+        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump, self.lan_tcpdump):
             if proc and proc.poll() is None:
                 proc.terminate()
-        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump):
+        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump, self.lan_tcpdump):
             if proc:
                 try:
                     proc.wait(timeout=5)
@@ -277,6 +284,11 @@ def dump_debug(rig):
         if rig.tcpdump_file and os.path.exists(rig.tcpdump_file):
             print("---- tcpdump (up:wan-up) ----", file=sys.stderr)
             with open(rig.tcpdump_file) as fp:
+                sys.stderr.write(fp.read())
+            sys.stderr.flush()
+        if rig.lan_tcpdump_file and os.path.exists(rig.lan_tcpdump_file):
+            print("---- tcpdump (host:lan-host icmp6) ----", file=sys.stderr)
+            with open(rig.lan_tcpdump_file) as fp:
                 sys.stderr.write(fp.read())
             sys.stderr.flush()
     except Exception as exc:  # noqa: BLE001 - best effort diagnostics

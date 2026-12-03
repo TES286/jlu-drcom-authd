@@ -530,6 +530,12 @@ static int send_ra(drcom_ndp_t *n, bool mcast, const struct in6_addr *to)
 		.s6_addr = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
 	struct in6_addr dst = mcast ? all_nodes : *to;
 	int r = icmp6_send_on(n->down_icmp_fd, n->down_idx, &n->down_ll, &dst, buf, len);
+	if (r < 0)
+		drcom_log_warn("ipv6 relay: RA send failed: %s", strerror(-r));
+	else if (mcast)
+		drcom_log_debug("ipv6 relay: relayed RA to ff02::1 (%zu bytes, lifetime %u)",
+						len,
+						(unsigned)n->ra.router_lifetime);
 	if (mcast)
 		n->last_mcast_ra_ms = now_ms();
 	return r;
@@ -567,7 +573,11 @@ static void send_rs_upstream(drcom_ndp_t *n)
 		return;
 	static const struct in6_addr all_routers = {
 		.s6_addr = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
-	(void)icmp6_send_on(n->up_icmp_fd, n->up_idx, &n->up_ll, &all_routers, rs, len);
+	int r = icmp6_send_on(n->up_icmp_fd, n->up_idx, &n->up_ll, &all_routers, rs, len);
+	if (r < 0)
+		drcom_log_warn("ipv6 relay: RS send upstream failed: %s", strerror(-r));
+	else
+		drcom_log_debug("ipv6 relay: sent RS upstream");
 }
 
 /* ---- jitter timer (RFC 4861 6.2.6 RA delay) ---- */
@@ -719,6 +729,9 @@ static void handle_up_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
 			return;
 		}
 
+		drcom_log_debug("ipv6 relay: upstream RA: lifetime=%u prefixes=%u",
+						(unsigned)ra.router_lifetime,
+						ra.n_prefixes);
 		n->ra = ra;
 		n->upstream_seen = true;
 		n->upstream_lifetime = ra.router_lifetime;
