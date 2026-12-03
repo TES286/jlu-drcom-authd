@@ -60,7 +60,9 @@ def main(port: int) -> int:
     challenge_count = 0
     logout_count = 0
 
-    deadline = time.time() + 30  # safety: stop after 30s no matter what
+    # Safety deadline; overridable so long-lived scenarios (the IPv6 relay
+    # e2e needs ~2 minutes) can keep the mock around.
+    deadline = time.time() + float(os.environ.get("DRCOM_MOCK_DEADLINE", "30"))
 
     while time.time() < deadline:
         sock.settimeout(max(0.5, deadline - time.time()))

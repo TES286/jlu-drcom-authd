@@ -34,6 +34,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = "2001:db8:1:2::"
+# Prefix as it appears inside actual addresses ("2001:db8:1:2:xxxx...").
+NET_PREFIX = "2001:db8:1:2:"
 UP4 = "10.0.12.1/24"
 PORT = 61440
 
@@ -143,7 +145,8 @@ class Rig:
             ["ip", "netns", "exec", "up", sys.executable,
              os.path.join(HERE, "mock_server.py"), str(PORT)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env={**os.environ, "DRCOM_MOCK_BIND": "0.0.0.0"})
+            env={**os.environ, "DRCOM_MOCK_BIND": "0.0.0.0",
+                 "DRCOM_MOCK_DEADLINE": "180"})
         time.sleep(1)
         print("---- up: listening UDP sockets ----", flush=True)
         print(ns("up", "ss", "-uln", check=False), flush=True)
@@ -324,7 +327,7 @@ def host_global_addr():
     out = ns("host", "ip", "-6", "addr", "show", "dev", "lan-host", check=False)
     for line in out.splitlines():
         line = line.strip()
-        if line.startswith("inet6 " + PREFIX) and "scope global" in line:
+        if line.startswith("inet6 " + NET_PREFIX) and "scope global" in line:
             return line.split()[1].split("/")[0]
     return None
 
