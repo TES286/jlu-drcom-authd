@@ -71,6 +71,8 @@ class Rig:
         self.radvd = None
         self.mock = None
         self.daemon = None
+        self.tcpdump = None
+        self.tcpdump_file = None
         self.tmp = tempfile.mkdtemp(prefix="drcom-ipv6-e2e-")
         self.radvd_conf = os.path.join(self.tmp, "radvd.conf")
         self.daemon_conf = os.path.join(self.tmp, "daemon.conf")
@@ -135,6 +137,36 @@ class Rig:
              os.path.join(HERE, "mock_server.py"), str(PORT)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env={**os.environ, "DRCOM_MOCK_BIND": "0.0.0.0"})
+        time.sleep(1)
+        print("---- up: listening UDP sockets ----", flush=True)
+        print(ns("up", "ss", "-uln", check=False), flush=True)
+
+        # v4 sanity: the mock must be reachable (no ICMP refused) from rtr.
+        probe = ns("rtr", sys.executable, "-c",
+                   "import socket\n"
+                   "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                   f"s.connect(('10.0.12.1', {PORT}))\n"
+                   "s.send(b'probe')\n"
+                   "try:\n"
+                   "    s.settimeout(1.0)\n"
+                   "    s.recv(2)\n"
+                   "    print('probe: got data')\n"
+                   "except socket.timeout:\n"
+                   "    print('probe: silent (reachable)')\n"
+                   "except ConnectionRefusedError as e:\n"
+                   "    print('probe: REFUSED', e)\n",
+                   check=False)
+        print(f"---- v4 probe from rtr to mock: {probe.strip()}", flush=True)
+
+        # Packet-level evidence for diagnosis.
+        if shutil.which("tcpdump"):
+            self.tcpdump_file = os.path.join(self.tmp, "up-wan.tcpdump")
+            self.tcpdump = subprocess.Popen(
+                ["ip", "netns", "exec", "up", "tcpdump", "-n", "-l",
+                 "-i", "wan-up", "udp", "port", str(PORT), "or", "icmp"],
+                stdout=open(self.tcpdump_file, "w"), stderr=subprocess.STDOUT)
+        else:
+            print("(tcpdump not available; no capture)", flush=True)
 
         # Wait for the upstream RA to be flowing (rtr WAN SLAAC).
         wait_until(lambda: "2001:db8:1:2:" in ns(
@@ -187,10 +219,10 @@ AddressTtlSec = 90
         return getattr(self, "_log", b"")
 
     def teardown(self):
-        for proc in (self.daemon, self.radvd, self.mock):
+        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump):
             if proc and proc.poll() is None:
                 proc.terminate()
-        for proc in (self.daemon, self.radvd, self.mock):
+        for proc in (self.daemon, self.radvd, self.mock, self.tcpdump):
             if proc:
                 try:
                     proc.wait(timeout=5)
@@ -240,6 +272,11 @@ def dump_debug(rig):
                     "net.ipv6.conf.wan-rtr.accept_ra"):
             out = ns("rtr", "sysctl", var, check=False)
             print(f"---- rtr: {var} = {out.strip()}", file=sys.stderr)
+        if rig.tcpdump_file and os.path.exists(rig.tcpdump_file):
+            print("---- tcpdump (up:wan-up) ----", file=sys.stderr)
+            with open(rig.tcpdump_file) as fp:
+                sys.stderr.write(fp.read())
+            sys.stderr.flush()
     except Exception as exc:  # noqa: BLE001 - best effort diagnostics
         print(f"(debug dump failed: {exc})", file=sys.stderr)
 
