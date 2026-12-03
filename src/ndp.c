@@ -554,7 +554,13 @@ static int send_invalidation_ra(drcom_ndp_t *n)
 
 	static const struct in6_addr all_nodes = {
 		.s6_addr = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
-	return icmp6_send_on(n->down_icmp_fd, n->down_idx, &n->down_ll, &all_nodes, buf, len);
+	int r =
+		icmp6_send_on(n->down_icmp_fd, n->down_idx, &n->down_ll, &all_nodes, buf, len);
+	if (r < 0)
+		drcom_log_warn("ipv6 relay: invalidation RA send failed: %s", strerror(-r));
+	else
+		drcom_log_notice("ipv6 relay: sent invalidation RA (lifetime 0)");
+	return r;
 }
 
 /** Send an RS upstream to refresh RA state (odhcpd-style re-trigger). */

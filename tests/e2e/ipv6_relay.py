@@ -23,6 +23,7 @@ Asserts:
 Run: sudo python3 tests/e2e/ipv6_relay.py /path/to/jlu-drcom-authd
 """
 import os
+import fcntl
 import shutil
 import signal
 import socket
@@ -173,7 +174,7 @@ class Rig:
                 stdout=open(self.tcpdump_file, "w"), stderr=subprocess.STDOUT)
             self.lan_tcpdump_file = os.path.join(self.tmp, "host-lan.tcpdump")
             self.lan_tcpdump = subprocess.Popen(
-                ["ip", "netns", "exec", "host", "tcpdump", "-n", "-l",
+                ["ip", "netns", "exec", "host", "tcpdump", "-n", "-vv", "-l",
                  "-i", "lan-host", "icmp6"],
                 stdout=open(self.lan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
             self.rtr_wan_tcpdump_file = os.path.join(self.tmp, "rtr-wan.tcpdump")
@@ -183,7 +184,7 @@ class Rig:
                 stdout=open(self.rtr_wan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
             self.rtr_lan_tcpdump_file = os.path.join(self.tmp, "rtr-lan.tcpdump")
             self.rtr_lan_tcpdump = subprocess.Popen(
-                ["ip", "netns", "exec", "rtr", "tcpdump", "-n", "-l",
+                ["ip", "netns", "exec", "rtr", "tcpdump", "-n", "-vv", "-l",
                  "-i", "lan-rtr", "icmp6"],
                 stdout=open(self.rtr_lan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
         else:
@@ -230,14 +231,19 @@ AddressTtlSec = 90
     def daemon_log(self):
         """Accumulated (non-blocking) stdout+stderr of the daemon."""
         try:
-            import fcntl
             fd = self.daemon.stdout.fileno()
             fl = fcntl.fcntl(fd, fcntl.F_GETFL)
             fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-            chunk = self.daemon.stdout.read() or b""
+            while True:
+                try:
+                    chunk = os.read(fd, 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                self._log = (getattr(self, "_log", b"")) + chunk
             fcntl.fcntl(fd, fcntl.F_SETFL, fl)
-            self._log = (getattr(self, "_log", b"")) + chunk
-        except (BlockingIOError, ValueError, OSError):
+        except (ValueError, OSError):
             pass
         return getattr(self, "_log", b"")
 
