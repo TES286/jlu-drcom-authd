@@ -116,6 +116,8 @@ class Client:
                     data, _from = self.sock.recvfrom(2048)
                 except socket.timeout:
                     break
+                print(f"recv {len(data)}B from {_from}: {data[:64].hex()}",
+                      file=sys.stderr, flush=True)
                 reply = parse_reply(data)
                 if not reply or reply["type"] is None:
                     continue

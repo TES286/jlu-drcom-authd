@@ -91,11 +91,32 @@ class Rig:
         self.mock = None
         self.daemon = None
         self.udhcpc = None
+        self.rtr_tcpdump = None
+        self.host2_tcpdump = None
+        self.rtr_tcpdump_file = None
+        self.host2_tcpdump_file = None
         self.tmp = tempfile.mkdtemp(prefix="drcom-dhcp4-e2e-")
         self.daemon_conf = os.path.join(self.tmp, "daemon.conf")
         self.lease_file = os.path.join(self.tmp, "dhcp4.leases")
         self.script = os.path.join(self.tmp, "udhcpc-script.sh")
         self._log = b""
+
+    def start_captures(self):
+        """Packet-level evidence for diagnosis (tcpdump optional)."""
+        if not shutil.which("tcpdump"):
+            print("(tcpdump not available; no capture)", flush=True)
+            return
+        self.rtr_tcpdump_file = os.path.join(self.tmp, "rtr.tcpdump")
+        self.rtr_tcpdump = subprocess.Popen(
+            ["ip", "netns", "exec", "rtr", "tcpdump", "-n", "-vv", "-l",
+             "-i", "any", "udp", "port", "67", "or", "udp", "port", "68"],
+            stdout=open(self.rtr_tcpdump_file, "w"), stderr=subprocess.STDOUT)
+        self.host2_tcpdump_file = os.path.join(self.tmp, "host2.tcpdump")
+        self.host2_tcpdump = subprocess.Popen(
+            ["ip", "netns", "exec", "host2", "tcpdump", "-n", "-vv", "-l",
+             "-e", "-i", "lan2-host", "udp", "port", "67", "or", "udp",
+             "port", "68"],
+            stdout=open(self.host2_tcpdump_file, "w"), stderr=subprocess.STDOUT)
 
     def setup(self):
         for name in ("up", "rtr", "host1", "host2"):
@@ -188,6 +209,7 @@ exit 0
 """)
         os.chmod(self.script, 0o755)
 
+        self.start_captures()
         self.start_daemon()
 
     def start_daemon(self):
@@ -230,7 +252,8 @@ exit 0
         self.daemon = None
 
     def teardown(self):
-        procs = (self.daemon, self.mock, self.udhcpc)
+        procs = (self.daemon, self.mock, self.udhcpc, self.rtr_tcpdump,
+                 self.host2_tcpdump)
         for proc in procs:
             if proc and proc.poll() is None:
                 proc.terminate()
@@ -303,6 +326,13 @@ def dump_debug(rig):
                     "net.ipv4.conf.lan2-rtr.proxy_arp"):
             out = ns("rtr", "sysctl", var, check=False)
             print(f"---- rtr: {var} = {out.strip()}", file=sys.stderr)
+        for fname, label in ((rig.rtr_tcpdump_file, "rtr: any udp 67/68"),
+                            (rig.host2_tcpdump_file, "host2: lan2-host udp 67/68")):
+            if fname and os.path.exists(fname):
+                print(f"---- tcpdump ({label}) ----", file=sys.stderr)
+                with open(fname) as fp:
+                    sys.stderr.write(fp.read())
+                sys.stderr.flush()
     except Exception as exc:  # noqa: BLE001 - best effort diagnostics
         print(f"(debug dump failed: {exc})", file=sys.stderr)
 
