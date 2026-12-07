@@ -61,7 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential meson ninja-build pkg-config \
-            libsystemd-dev python3 radvd tcpdump
+            libsystemd-dev python3 radvd tcpdump busybox
 
       - name: Configure
         run: |
@@ -82,6 +82,10 @@ jobs:
       - name: Run IPv6 relay E2E test (netns + radvd)
         run: |
           sudo python3 tests/e2e/ipv6_relay.py build/src/jlu-drcom-authd
+
+      - name: Run DHCPv4 server E2E test (netns + udhcpc)
+        run: |
+          sudo python3 tests/e2e/dhcp4.py build/src/jlu-drcom-authd
 
       - uses: actions/setup-java@v4
         with:
