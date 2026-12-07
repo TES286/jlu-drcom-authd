@@ -195,8 +195,20 @@ handle_msg(drcom_dhcp4_t *d, struct dhcp4_iface *ifn, const drcom_dhcp4_pkt_t *p
 
 	drcom_dhcp4core_result_t res = drcom_dhcp4core_handle(d->core, &cl, &req, now_ms());
 
-	if (res.action == DRCOM_DHCP4_ACTION_SILENT)
+	if (res.action == DRCOM_DHCP4_ACTION_SILENT) {
+		/* No reply — but RELEASE/DECLINE still drop their /32 route
+		 *  (RELEASE: ciaddr; DECLINE: the requested address) and mark
+		 *  the lease file dirty. */
+		if (p->msg_type == DRCOM_DHCP4_MSG_RELEASE ||
+			p->msg_type == DRCOM_DHCP4_MSG_DECLINE) {
+			uint32_t gone =
+				p->msg_type == DRCOM_DHCP4_MSG_RELEASE ? p->ciaddr : p->requested_ip;
+			if (gone != 0 && drcom_netlink_route_host_v4(ifn->ifidx, gone, false) < 0)
+				drcom_log_warn("dhcp4: removing /32 route failed");
+			d->dirty = true;
+		}
 		return;
+	}
 
 	/* Build the reply. */
 	drcom_dhcp4_reply_t r = {
@@ -262,12 +274,6 @@ handle_msg(drcom_dhcp4_t *d, struct dhcp4_iface *ifn, const drcom_dhcp4_pkt_t *p
 	if (res.action == DRCOM_DHCP4_ACTION_ACK && p->msg_type != DRCOM_DHCP4_MSG_INFORM) {
 		if (drcom_netlink_route_host_v4(ifn->ifidx, res.addr, true) < 0)
 			drcom_log_warn("dhcp4: installing /32 route failed");
-		d->dirty = true;
-	} else if (p->msg_type == DRCOM_DHCP4_MSG_RELEASE ||
-			   p->msg_type == DRCOM_DHCP4_MSG_DECLINE) {
-		uint32_t gone = p->ciaddr != 0 ? p->ciaddr : p->requested_ip;
-		if (gone != 0 && drcom_netlink_route_host_v4(ifn->ifidx, gone, false) < 0)
-			drcom_log_warn("dhcp4: removing /32 route failed");
 		d->dirty = true;
 	}
 
