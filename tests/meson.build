@@ -6,6 +6,7 @@ tests_unit = [
     ['test_cpufeatures', 'unit/test_cpufeatures.c'],
     ['test_crypto',      'unit/test_crypto.c'],
     ['test_dhcp4pkt',    'unit/test_dhcp4pkt.c'],
+    ['test_dhcp4core',   'unit/test_dhcp4core.c'],
     ['test_dns',         'unit/test_dns.c'],
     ['test_icmp6',       'unit/test_icmp6.c'],
     ['test_protocol',    'unit/test_protocol.c'],
