@@ -402,7 +402,9 @@ static void test_parse_malformed(void)
 	CHECK(drcom_dhcp4_parse(discover, sizeof(discover), NULL) < 0, "NULL out accepted");
 
 	/* Wrong op / bad magic. */
-	uint8_t buf[264];
+	/* Room for the overlong client-id appended below (writes up to
+	 * offset 275). */
+	uint8_t buf[320];
 	memcpy(buf, discover, sizeof(discover));
 	buf[0] = DRCOM_DHCP4_BOOTREPLY;
 	CHECK(drcom_dhcp4_parse(buf, sizeof(buf), &p) < 0, "BOOTREPLY accepted");
