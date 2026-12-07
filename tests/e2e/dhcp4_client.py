@@ -96,20 +96,49 @@ def parse_reply(data):
 
 
 class Client:
+    """A DHCP client with a UDP :68 send socket and an AF_PACKET raw
+    receive socket.  The raw path is how real clients (udhcpc, dhclient)
+    see replies addressed to an address the host has not configured
+    yet — a plain UDP socket cannot receive IP-unicast OFFERs to yiaddr
+    while the host has no IPv4 address, nor broadcast replies (the
+    namespace cannot route 255.255.255.255 locally)."""
+
     def __init__(self, iface):
         self.iface = iface
         self.chaddr = mac_bytes(iface) + b"\x00" * 10
+        self.mac = self.chaddr[:6]
+
+        # Send path: proper source port 68 (0.0.0.0 until configured).
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        try:
-            self.sock.setsockopt(socket.SOL_SOCKET, 25,  # SO_BINDTODEVICE
-                                 iface.encode() + b"\x00")
-        except OSError:
-            pass
         self.sock.bind(("", 68))
-        self.sock.settimeout(6)
+
+        # Receive path: every IPv4 frame on the interface.
+        self.rx = socket.socket(socket.AF_PACKET, socket.SOCK_RAW,
+                                socket.htons(0x0800))
+        self.rx.bind((iface, 0))
+        self.rx.settimeout(6)
         self.xid = int(time.time()) & 0x7fffffff
+
+    def _dhcp_from_frame(self, frame):
+        """Extract the DHCP payload from an Ethernet frame, or None."""
+        if len(frame) < 14 + 20 + 8 or frame[12:14] != b"\x08\x00":
+            return None
+        dst_mac = frame[:6]
+        if dst_mac != b"\xff" * 6 and dst_mac != self.mac:
+            return None
+        ip_hdr = frame[14:34]
+        if (ip_hdr[0] >> 4) != 4 or ip_hdr[9] != 17:
+            return None
+        ihl = (ip_hdr[0] & 0x0f) * 4
+        udp = frame[14 + ihl:14 + ihl + 8]
+        if len(udp) < 8 or udp[0:2] != b"\x00\x43":
+            return None  # not from the server port
+        sport, dport, ulen = struct.unpack("!HHH", udp[:6])
+        if dport != 68:
+            return None
+        return frame[14 + ihl + 8:14 + ihl + ulen]
 
     def transact(self, msg, unicast_to=None):
         dst = unicast_to if unicast_to else ("255.255.255.255", 67)
@@ -118,16 +147,17 @@ class Client:
             deadline = time.time() + 3
             while time.time() < deadline:
                 try:
-                    data, _from = self.sock.recvfrom(2048)
+                    frame, _from = self.rx.recvfrom(2048)
                 except socket.timeout:
                     break
-                print(f"recv {len(data)}B from {_from}: {data[:64].hex()}",
+                data = self._dhcp_from_frame(frame)
+                if not data:
+                    continue
+                print(f"recv {len(data)}B: {data[:64].hex()}",
                       file=sys.stderr, flush=True)
                 reply = parse_reply(data)
                 if not reply or reply["type"] is None:
                     continue
-                if unicast_to and reply["type"] == NAK:
-                    return reply
                 return reply
         return None
 
