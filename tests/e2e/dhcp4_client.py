@@ -55,7 +55,7 @@ def encode_opts(pairs):
 def build_msg(xid, chaddr, opts, ciaddr=0, flags=0x8000):
     head = struct.pack("!BBBBIHHIIII", 1, 1, 6, 0, xid, 0, flags,
                        ciaddr, 0, 0, 0)
-    head += chaddr + b"\x00" * 10
+    head += chaddr  # 16 bytes (MAC + zero padding), already padded
     head += b"\x00" * 64
     head += b"\x00" * 128
     head += MAGIC
