@@ -3,7 +3,8 @@
 The `IPv6Relay` feature gives downstream (LAN) hosts real IPv6
 connectivity on a campus network that hands out exactly one /64 per port
 via SLAAC and provides no Prefix Delegation. The daemon re-announces the
-upstream /64 on the downstream interface (RA relay) and repairs Neighbor
+upstream /64 (plus any configured extra prefixes, e.g. a local ULA) on
+every configured downstream interface (RA relay) and repairs Neighbor
 Discovery on the upstream side (NDP proxy), so downstream hosts
 autoconfigure addresses from the same /64 and stay reachable from
 outside. The data plane itself stays in the Linux kernel.
@@ -30,9 +31,13 @@ OpenWrt's odhcpd relay makes for this scenario.
 
 Feature 1, RA relay: upstream Router Advertisements are validated
 (hop limit 255, code 0, link-local source, per-option bounds) and then
-*re-originated* downstream — transparent forwarding is impossible
-because the upstream router's MAC is not reachable on the LAN. The relayed
-RA uses:
+*re-originated* on every configured downstream interface — transparent
+forwarding is impossible because the upstream router's MAC is not
+reachable on the LAN. Each LAN gets its own SLLA (that link's MAC),
+its own jitter draw and its own MinDelayBetweenRAs budget; an upstream
+RA triggers an (independently jittered) RA on every LAN, an RS on one
+LAN is answered on that LAN only, and the periodic safety RAs run per
+LAN with independent jitter. The relayed RA uses:
 
 * our LAN link-local address as source and our MAC in SLLA;
 * every upstream PIO, with the **L bit cleared and A bit kept**;
@@ -90,10 +95,16 @@ Loop guards (RFC 4389 §6): an upstream RA carrying the P bit (another
 proxy upstream) or any RA on the downstream interface (another router
 on the LAN) disables RA relaying with a journal warning.
 
-The relay is gated on authentication: main.c wires
-`drcom_authd_set_status_cb()` so the relay advertises only while the
-drcom session is ONLINE, and withdraws (invalidation RA + removal of
-all proxy entries and host routes) when it is not.
+The relay's *campus-facing* advertisement is gated on authentication:
+main.c wires `drcom_authd_set_status_cb()` so relayed prefixes are
+advertised only while the drcom session is ONLINE; losing ONLINE (or
+the upstream router's lifetime expiring) deprecates just the relayed
+PIOs. Configured extra prefixes stay advertised (see above) and their
+host routes stay installed, so intra-LAN routing survives the blip.
+The address table is keyed by (address, LAN): a host that moves
+segments simply creates a second entry — the /128 host route goes via
+the segment it is currently seen on — and the old entry expires
+through the normal TTL/GC.
 
 ## Prerequisites
 
@@ -110,6 +121,29 @@ The daemon itself needs CAP_NET_RAW and CAP_NET_ADMIN; the packaged
 units request exactly those two. The daemon logs a warning when the
 forwarding/proxy_ndp sysctls are unset at startup.
 
+## Extra prefixes
+
+`ExtraPrefix` (repeatable, up to 8, `addr/plen`) announces additional
+prefixes in every re-originated RA — typically a local ULA that keeps
+the LAN talking to itself. The PIO flag policy is exactly the same as
+for relayed prefixes: **L cleared, A kept** (hosts SLAAC from it but
+route through us), M/O stay 0 and the RFC 4389 proxy bit is set. An
+extra prefix that overlaps a currently relayed upstream prefix is
+skipped with a one-time journal note (the relayed, lifetime-decayed PIO
+wins). Learning covers the union of relayed and extra prefixes, but
+only relayed-prefix addresses are proxied upstream (NTF_PROXY + NUD
+answers) — nobody on the WAN can route to the extras; their hosts get
+the /128 host route via their LAN so segment-to-segment traffic works.
+
+Extra prefixes are advertised whenever the engine runs, independently
+of the authentication state: withdrawing them on an auth blip would
+deprecate the LAN's own addresses and break intra-LAN routing (with
+L=0, hosts have no on-link route to each other). When they are
+configured the relay also advertises upstream-independently (RA = extra
+PIOs only, router lifetime = `RouterLifetimeSec` if set, else
+3 x `MaxRtrAdvIntervalSec` capped at 9000), enabling pure-LAN
+deployments.
+
 ## Configuration
 
 See `systemd/jlu-drcom-authd.conf.example`. Briefly:
@@ -118,7 +152,10 @@ See `systemd/jlu-drcom-authd.conf.example`. Briefly:
 | -------------------- | ------- | ------- |
 | `Enabled`            | false   | Master switch. |
 | `UpstreamIface`      | Network.Interface | WAN (campus) side. |
-| `DownstreamIface`    | —       | LAN side, required. |
+| `DownstreamIface`    | —       | LAN side(s), required: comma-separated list of 1..8 interfaces. |
+| `ExtraPrefix`        | none    | Repeatable `addr/plen`, announced in every RA. |
+| `ExtraPrefixValidSec` | 86400  | Valid lifetime of extra prefixes, 60..604800. |
+| `ExtraPrefixPreferredSec` | 14400 | Preferred lifetime of extra prefixes. |
 | `MaxRtrAdvIntervalSec` | 600    | Periodic safety RA interval, 4..1800. |
 | `RouterLifetimeSec`  | 0       | 0 = copy upstream (capped 9000), else fixed override. |
 | `AddressTtlSec`      | 3600    | Liveness TTL of learned addresses. |
@@ -134,6 +171,9 @@ configuration is out of scope.
   [0, 0.8) s (`net.ipv6.ipv4.conf.*.proxy_delay` equivalent:
   `net/ipv6` neighbor sysctl, default 80 in USER_HZ); upstream NS
   retransmits cover it. Tune per-interface if needed.
+* Per-LAN state assumes the LANs are separate, non-bridged links; the
+  loop guard (an RA from another router seen on LAN i) stops
+  advertising on that LAN only.
 * MLD-snooping switches between hosts and this router must pass
   solicited-node multicast (the kernel's proxy entries join them; the
   daemon's own taps rely on IFF_ALLMULTI).
@@ -144,14 +184,17 @@ configuration is out of scope.
 
 ## Testing
 
-`tests/e2e/ipv6_relay.py` builds three network namespaces, runs radvd as
-the reference campus router and the mock Drcom server in "up", the
-daemon with `IPv6Relay` in "rtr", and asserts: WAN SLAAC, host SLAAC
-from the re-originated RA with a default route, the /128 route lookup,
-upstream NS resolution through the proxy entry (neighbor MAC == router
-WAN MAC), pings both directions, and the lifetime-0 withdraw on
-SIGTERM. It needs root and is executed under `sudo` in CI (amd64 and
-arm64 runners).
+`tests/e2e/ipv6_relay.py` builds four network namespaces — radvd as
+the reference campus router plus the mock Drcom server in "up", the
+daemon with `IPv6Relay` serving **two** LANs in "rtr", and one host per
+LAN — and asserts: WAN SLAAC, both hosts SLAACing the campus /64 from
+the re-originated RAs, both hosts SLAACing the configured ULA
+`ExtraPrefix`, per-LAN SLLA correctness (each RA carries its own
+link's MAC), per-segment /128 route lookups, upstream NS resolution
+through the proxy entries for both hosts, cross-segment ULA pings both
+directions, pings to upstream, and the lifetime-0 withdraw on SIGTERM
+on both LANs. It needs root and is executed under `sudo` in CI (amd64
+and arm64 runners).
 
 ## References
 

@@ -9,6 +9,12 @@
 3. Target arm64 as the primary platform, with amd64 as a fully supported
    secondary target.
 4. Have no heavyweight runtime dependencies beyond libsystemd.
+5. Be the routing manager of the small campus router it runs on: the
+   daemon authenticates the uplink and manages the LAN side (IPv6 RA
+   relay + NDP proxy across multiple downstream interfaces with
+   configurable extra prefixes, a sticky-address IPv4 DHCP server over
+   a shared pool).  The LAN services deliberately survive auth blips;
+   only the campus-facing relaying is gated on the ONLINE state.
 
 ## Non-goals
 
@@ -99,12 +105,28 @@ authentication inline on a keepalive failure (see
   logs and ignores it.  A real reload would need to re-read config,
   tear down the existing session (logout), and start a new one -
   equivalent to a `systemctl restart`, which is already cheap.
-* **Capabilities beyond the relay.** Authentication itself needs no
-  capabilities (ephemeral ports, server on 61440 >= 1024).  The unit's
-  bounding set requests `CAP_NET_ADMIN CAP_NET_RAW` solely for the
-  optional IPv6Relay feature (raw ICMPv6 + AF_PACKET sockets,
-  rtnetlink NTF_PROXY/ /128-route programming); the feature degrades
-  gracefully (auth continues) when they are unavailable.
+* **Capabilities beyond the LAN features.** Authentication itself needs
+  no capabilities (ephemeral ports, server on 61440 >= 1024).  The
+  unit's bounding set requests `CAP_NET_ADMIN CAP_NET_RAW
+  CAP_NET_BIND_SERVICE` solely for the optional LAN features (raw
+  ICMPv6 + AF_PACKET sockets, rtnetlink NTF_PROXY / host-route
+  programming, binding the DHCPv4 server port 67); both features
+  degrade gracefully (auth continues) when they are unavailable.
+
+## Why multiple downstream interfaces, one engine?
+
+The multi-LAN IPv6 relay and the shared-pool DHCPv4 server both make
+the LAN side *one thing to configure*: a single engine (and a single
+configuration section) manages every listed interface, with per-link
+state (MAC, link-local, sockets, rate budgets) hidden inside.  The
+learned-address tables are keyed by (address, segment) so a host that
+moves between segments simply creates a new entry while the old one
+expires through the normal TTL/GC — no migration logic.  Both features
+install per-lease /32 (IPv4) or /128 (IPv6) host routes via the
+segment the host actually lives on, which makes cross-segment traffic
+routed and same-segment traffic L2-direct, flipping purely on where
+the host route points.  Full designs: `docs/ipv6-relay.md`,
+`docs/dhcp4.md`.
 
 ## Why is the IPv6 relay split kernel/hybrid?
 

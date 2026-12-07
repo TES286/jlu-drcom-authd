@@ -1,15 +1,22 @@
 # jlu-drcom-authd
 
-A systemd-native Drcom authentication daemon for the Jilin University
-campus network.  Written in C17 with first-class `sd-event`, `sd-journal`,
-`sd-daemon` integration and tuned for arm64 (with amd64 as a fully
-supported secondary target).
+A systemd-native Drcom authentication daemon and LAN routing manager
+for the Jilin University campus network.  Written in C17 with
+first-class `sd-event`, `sd-journal`, `sd-daemon` integration and tuned
+for arm64 (with amd64 as a fully supported secondary target).
 
 The daemon implements the JLU Drcom wire protocol (challenge → login →
 keep-alive → logout) and is designed to live its entire lifecycle inside
 systemd: it consumes `sd_event` for the main loop, feeds the systemd
 watchdog, sends structured journal entries, exposes live status via
 `sd_notify("STATUS=…")`, and ships with hardened unit files.
+
+On top of the authentication it manages the router's LAN side: an
+IPv6 RA relay + NDP proxy serving multiple downstream interfaces with
+configurable extra prefixes, and an IPv4 DHCP server with sticky
+per-device leases over one shared pool (see below).  Both LAN services
+survive authentication blips; only the campus-facing relaying is gated
+on the ONLINE state.
 
 ## Features
 
@@ -32,14 +39,26 @@ watchdog, sends structured journal entries, exposes live status via
   dispatched only when the kernel reports `HWCAP_ASIMD`.  No compile-time
   `-march` flags required.
 * **IPv6 relay (RA relay + NDP proxy).**  Optional `IPv6Relay` for
-  campus /64-per-port SLAAC networks: upstream Router Advertisements are
-  re-originated on the downstream interface (L bit cleared, A bit kept,
-  RFC 4389 proxy bit set) so downstream hosts SLAAC addresses from the
-  same /64, while learned addresses get kernel `NTF_PROXY` entries on
-  the WAN plus /128 routes via the LAN and unicast NUD probes are
-  answered from an `AF_PACKET` tap — upstream can resolve every
-  downstream host.  The relay advertises only while the drcom session is
-  ONLINE.  See [`docs/ipv6-relay.md`](docs/ipv6-relay.md).
+  campus /64-per-port SLAAC networks: upstream Router Advertisements
+  are re-originated on every configured downstream interface (L bit
+  cleared, A bit kept, RFC 4389 proxy bit set) so downstream hosts
+  SLAAC addresses from the same /64, while learned addresses get
+  kernel `NTF_PROXY` entries on the WAN plus /128 routes via the LAN
+  segment they live on, and unicast NUD probes are answered from an
+  `AF_PACKET` tap — upstream can resolve every downstream host.
+  Repeatable `ExtraPrefix` entries (e.g. a local ULA) are announced
+  with the same flag policy and keep the LAN routing to itself
+  through auth blips.  Campus-facing advertisement is gated on the
+  drcom session being ONLINE.  See
+  [`docs/ipv6-relay.md`](docs/ipv6-relay.md).
+* **IPv4 DHCP server.**  Optional `Dhcp4` with one shared pool served
+  on every listed interface: sticky allocation (the same device keeps
+  the same address across expiry, RELEASE and daemon restarts, unless
+  it is actively leased to someone else), the RFC 2131 decision
+  table, per-lease /32 host routes via the receiving segment, and
+  proxy_arp so the shared-subnet-over-multiple-segments model works.
+  Not gated on the Drcom auth state — the LAN keeps working through
+  auth blips.  See [`docs/dhcp4.md`](docs/dhcp4.md).
 * **Link state monitoring.** Subscribes to rtnetlink `RTMGRP_LINK`, closes
   the UDP socket on link-down, and schedules re-authentication on link-up.
   Notifications are handled when the `sd_event` loop is available; a
@@ -151,11 +170,18 @@ KeepAliveSec = 20
 LogLevel = info
 Foreground = false
 
-# Optional same-/64 IPv6 relay (see docs/ipv6-relay.md).
+# Optional same-/64 IPv6 relay across multiple LANs (see docs/ipv6-relay.md).
 # [IPv6Relay]
 # Enabled = true
-# DownstreamIface = br0
-# UpstreamIface = eth0   # default: the Network Interface
+# DownstreamIface = br0, lan1      # 1..8 interfaces
+# UpstreamIface = eth0             # default: the Network Interface
+# ExtraPrefix = fd12:3456:789a::/64  # optional extra (e.g. ULA) prefixes
+
+# Optional IPv4 DHCP server, one shared pool (see docs/dhcp4.md).
+# [Dhcp4]
+# Enabled = true
+# Interfaces = br0, lan1
+# Pool = 10.1.0.0/24
 ```
 
 A `PasswordFile = /path/to/file` (mode `0600`) is preferred over an
@@ -265,18 +291,35 @@ round-trips; it has no fixed millisecond latency guarantee.
 ### IPv6 relay
 
 When `IPv6Relay` is enabled, a second engine (`src/ndp.c`) is
-constructed next to the authd state machine and gated on its state
-transitions: it starts learning (DAD/NS/RS snooping on an ALLMULTI
-`AF_PACKET` tap, kernel neighbor notifications and a startup neighbor
-dump) immediately, but only advertises while the session is ONLINE.
-Advertising means re-originating upstream RAs on the downstream
-interface and installing `NTF_PROXY` neighbor entries plus /128 host
-routes for every learned downstream address; withdrawal sends a
-lifetime-0 RA and removes the kernel state. The data plane is pure
-kernel forwarding. The control plane uses four sockets (two raw
-ICMPv6, two `AF_PACKET` with BPF filters) wired into the same
-`sd_event` loop, plus a 1 s tick and an RA jitter timer — see
+constructed next to the authd state machine and serves every
+configured downstream interface from one set of per-LAN state
+(sockets, MAC, link-local, rate budgets, jitter timers). It starts
+learning (DAD/NS/RS snooping on per-LAN ALLMULTI `AF_PACKET` taps,
+kernel neighbor notifications and startup neighbor dumps) immediately,
+but advertises relayed campus prefixes only while the session is
+ONLINE; configured extra prefixes are advertised regardless, so the
+LAN keeps routing to itself through auth blips. Advertising means
+re-originating upstream RAs on each LAN and installing `NTF_PROXY`
+neighbor entries plus /128 host routes for every learned downstream
+address, via the LAN segment it was learned on; withdrawal sends a
+lifetime-0 RA on every LAN and removes the kernel state. The data
+plane is pure kernel forwarding. The control plane wires each LAN's
+raw ICMPv6 + `AF_PACKET` tap sockets into the same `sd_event` loop,
+plus a 1 s tick and a per-LAN RA jitter timer — see
 [`docs/ipv6-relay.md`](docs/ipv6-relay.md) for the full design.
+
+### DHCPv4 server
+
+When `Dhcp4` is enabled, a third engine (`src/dhcp4.c`, on top of the
+socket-less `dhcp4core`/`dhcp4pkt` modules) serves the shared pool on
+every listed interface: one UDP socket on :67 (arrival interface via
+`IP_PKTINFO`) receives, one cooked `AF_PACKET` socket transmits
+straight to the client's chaddr — no ARP stalls for unconfigured
+clients. Leases are sticky per client identity (option 61, else the
+MAC), persist across restarts in the dnsmasq-compatible lease file,
+and each committed lease installs a /32 host route via the segment
+the client lives on. The service is intentionally independent of the
+Drcom auth state. See [`docs/dhcp4.md`](docs/dhcp4.md).
 
 ### Runtime CPU feature detection
 
@@ -315,7 +358,16 @@ Located in `tests/unit/`:
   nonexistent interfaces; `drcom_netlink_new/free()` lifecycle.
 * `test_icmp6.c` — ND wire formats: golden RA round-trip, the
   re-origination policy bytes (SLLA rewrite, L cleared, M/O cleared,
-  RFC 4389 proxy bit), NS/NA/RS builders, malformed-input rejection.
+  RFC 4389 proxy bit), extra-PIO flag policy and ordering, NS/NA/RS
+  builders, malformed-input rejection.
+* `test_dhcp4pkt.c` — DHCPv4 wire formats: golden DISCOVER parse, the
+  reply option matrix (core set, PRL filtering, T1/T2 defaults,
+  Maximum Message Size trimming), IP/UDP framing + checksum,
+  malformed-input rejection.
+* `test_dhcp4core.c` — the IPv4 allocation matrix with an injected
+  clock: sticky, remembered, collisions, moves, expiry, quarantine,
+  exhaustion, persistence round-trip (including dnsmasq-style and
+  corrupt input).
 
 ### End-to-end test
 
@@ -373,12 +425,21 @@ python3 tests/regression/install.py build
 ```
 
 A separate root-only end-to-end test (`tests/e2e/ipv6_relay.py`) builds
-three network namespaces, runs radvd as a reference campus router plus
-the mock Drcom server in the upstream namespace, and drives the full
-IPv6 relay chain: WAN SLAAC, host SLAAC from the re-originated RA,
-the /128 route, upstream NS resolution through the proxy entry, pings
-both directions, and the lifetime-0 withdraw on SIGTERM. CI runs it
-under `sudo` on amd64 and arm64; locally it skips when not run as root.
+four network namespaces, runs radvd as a reference campus router plus
+the mock Drcom server in the upstream namespace, the daemon serving
+*two* LANs with an extra ULA prefix, and drives the full relay chain:
+WAN SLAAC, both hosts SLAACing the campus /64 and the ULA from the
+re-originated RAs (each carrying its own LAN's SLLA), per-segment
+/128 routes, upstream NS resolution through the proxy entries, pings
+both directions including cross-segment ULA, and the lifetime-0
+withdraw on SIGTERM.  A second root-only test (`tests/e2e/dhcp4.py`)
+builds two LAN segments sharing one pool, runs busybox udhcpc as the
+reference DHCP client on one segment and a hand-crafted
+identity-injecting client on the other, and drives the DHCPv4 chain:
+leases, /32 routes, proxy_arp, cross-segment pings, stickiness across
+restarts and releases, moved clients, NAK and renewal paths.  CI runs
+both under `sudo` on amd64 and arm64; locally they skip when not run
+as root.
 
 ## Protocol reference
 
