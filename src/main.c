@@ -34,6 +34,8 @@
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-event.h>
 
+#include "dhcp4.h"
+
 static const char *opt_config = NULL;
 static const char *opt_iface = NULL;
 static int opt_foreground = 0;
@@ -274,11 +276,32 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* The DHCPv4 server is a LAN-side service: it is deliberately NOT
+	 * gated on the Drcom authentication state, so the local network
+	 * keeps working through auth blips.  A start failure never blocks
+	 * authentication. */
+	drcom_dhcp4_t *dhcp4 = NULL;
+	if (conf.dhcp4_enabled) {
+		dhcp4 = drcom_dhcp4_new(&conf, event);
+		if (!dhcp4) {
+			drcom_log_err("dhcp4 init failed; continuing without DHCPv4");
+		} else {
+			int rr = drcom_dhcp4_start(dhcp4);
+			if (rr < 0) {
+				drcom_log_err("dhcp4 start failed: %s; continuing without DHCPv4",
+							  strerror(-rr));
+				drcom_dhcp4_free(dhcp4);
+				dhcp4 = NULL;
+			}
+		}
+	}
+
 	r = drcom_authd_start(a);
 	if (r < 0) {
 		drcom_log_err("startup failed: %s", strerror(-r));
 		drcom_authd_free(a);
 		drcom_ndp_free(ndp);
+		drcom_dhcp4_free(dhcp4);
 		sd_event_unref(event);
 		return 1;
 	}
@@ -301,6 +324,10 @@ int main(int argc, char **argv)
 	if (ndp) {
 		drcom_log_info("ipv6 %s", drcom_ndp_status(ndp));
 		drcom_ndp_free(ndp);
+	}
+	if (dhcp4) {
+		drcom_log_info("%s", drcom_dhcp4_status(dhcp4));
+		drcom_dhcp4_free(dhcp4);
 	}
 	(void)sd_notify(0, "STOPPING=1");
 	sd_event_unref(event);

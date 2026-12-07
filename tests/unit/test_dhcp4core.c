@@ -130,7 +130,10 @@ static void test_sticky_basics(void)
 
 	/* Expiry: the lease is gone but the address stays preferred.
 	 *  (The renewal at t=3000 extended it; GC past that.) */
-	CHECK(drcom_dhcp4core_gc(core, 3000 + LEASE_SEC * 1000) == 1, "gc expiry");
+	uint32_t expired[8];
+	CHECK(drcom_dhcp4core_gc(core, 3000 + LEASE_SEC * 1000, expired, 8) == 1,
+		  "gc expiry");
+	CHECK(expired[0] == offered, "gc did not report the expired address");
 	CHECK(drcom_dhcp4core_active_leases(core) == 0, "expired lease still active");
 	CHECK(discover(core, &a, 0, 3000 + LEASE_SEC * 1000) == offered,
 		  "remembered preference lost");
@@ -172,7 +175,7 @@ static void test_collision_and_next_free(void)
 	/* A's lease expires; B still holds its own.  A DISCOVER again
 	 *  prefers its remembered address even though B is at another
 	 *  offset. */
-	drcom_dhcp4core_gc(core, 1000 + LEASE_SEC * 1000);
+	drcom_dhcp4core_gc(core, 1000 + LEASE_SEC * 1000, NULL, 0);
 	CHECK(discover(core, &a, 0, 2000) == FIRST_FREE, "A lost its sticky preference");
 
 	drcom_dhcp4core_free(core);

@@ -575,6 +575,132 @@ static void test_ipv6_relay_extra_prefix_validate(void)
 	CHECK(strstr(err, "differ") != NULL, "error mentions differ: %s", err);
 }
 
+static void test_dhcp4_parse(void)
+{
+	const char *path = "/tmp/drcom_test_dhcp4.conf";
+	write_tmp(path,
+			  "[Dhcp4]\n"
+			  "Enabled = true\n"
+			  "Interfaces = br0, lan1\n"
+			  "Pool = 10.1.0.0/24\n"
+			  "LeaseTimeSec = 3600\n"
+			  "RenewalTimeSec = 1200\n"
+			  "RebindingTimeSec = 1500\n"
+			  "Router = 10.1.0.1\n"
+			  "Dns = 10.10.10.10, 10.10.10.11\n"
+			  "DomainName = example.org\n"
+			  "MaxLeases = 128\n"
+			  "LeaseFile = /tmp/dhcp4.leases\n");
+
+	drcom_appconf_t c;
+	drcom_appconf_defaults(&c);
+	char err[256] = "";
+	int r = drcom_appconf_load(&c, path, err, sizeof(err));
+	CHECK(r == 0, "load failed: %s", err);
+	CHECK(c.dhcp4_enabled == 1, "dhcp4 not enabled");
+	CHECK(c.n_dhcp4_ifaces == 2 && strcmp(c.dhcp4_ifaces[0], "br0") == 0 &&
+			  strcmp(c.dhcp4_ifaces[1], "lan1") == 0,
+		  "interfaces wrong: %u/%s/%s",
+		  c.n_dhcp4_ifaces,
+		  c.dhcp4_ifaces[0],
+		  c.dhcp4_ifaces[1]);
+	CHECK(c.dhcp4_pool_set && c.dhcp4_pool_addr == 0x0a010000u && c.dhcp4_pool_plen == 24,
+		  "pool wrong: 0x%x/%u",
+		  c.dhcp4_pool_addr,
+		  (unsigned)c.dhcp4_pool_plen);
+	CHECK(c.dhcp4_lease_sec == 3600, "lease time wrong");
+	CHECK(c.dhcp4_renewal_sec == 1200 && c.dhcp4_rebinding_sec == 1500, "T1/T2 wrong");
+	CHECK(c.dhcp4_router_set && c.dhcp4_router == 0x0a010001u, "router wrong");
+	CHECK(c.n_dhcp4_dns == 2 && c.dhcp4_dns[0] == 0x0a0a0a0au &&
+			  c.dhcp4_dns[1] == 0x0a0a0a0bu,
+		  "dns wrong");
+	CHECK(strcmp(c.dhcp4_domain_name, "example.org") == 0,
+		  "domain wrong: %s",
+		  c.dhcp4_domain_name);
+	CHECK(c.dhcp4_max_leases == 128, "max leases wrong");
+	CHECK(strcmp(c.dhcp4_lease_file, "/tmp/dhcp4.leases") == 0,
+		  "lease file wrong: %s",
+		  c.dhcp4_lease_file);
+	unlink(path);
+}
+
+static void test_dhcp4_invalid_values(void)
+{
+	drcom_appconf_t c;
+	char err[256];
+
+	static const struct {
+		const char *key;
+		const char *val;
+		const char *want;
+	} bad[] = {
+		{"Interfaces", "a1, a2, a3, a4, a5, a6, a7, a8, a9", "too many"},
+		{"Interfaces", ",", "at least one"},
+		{"Interfaces", "br0, br0", "duplicate"},
+		{"Pool", "10.1.0.0", "a.b.c.d/plen"},
+		{"Pool", "10.1.0.0/16", "20..30"},
+		{"Pool", "10.1.0.0/31", "20..30"},
+		{"Pool", "not-an-ip/24", "not an IPv4"},
+		{"LeaseTimeSec", "30", "60..2147483647"},
+		{"Router", "10.1", "not an IPv4"},
+		{"Dns", "10.1.2.3, nope", "not an IPv4"},
+		{"MaxLeases", "4", ">= 8"},
+		{"Enabled", "maybe", "invalid Enabled"},
+	};
+	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		drcom_appconf_defaults(&c);
+		int r = drcom_appconf_set(&c, "Dhcp4", bad[i].key, bad[i].val, err, sizeof(err));
+		CHECK(r < 0, "%s = %s should be rejected", bad[i].key, bad[i].val);
+		CHECK(err[0] != 0 && strstr(err, bad[i].want) != NULL,
+			  "error should mention %s: %s",
+			  bad[i].want,
+			  err);
+	}
+
+	/* Cross-field rules. */
+	drcom_appconf_defaults(&c);
+	strncat(c.username, "user", sizeof(c.username) - 1);
+	strncat(c.password, "pass", sizeof(c.password) - 1);
+	c.mac[0] = 0xaa;
+	c.dhcp4_enabled = 1;
+	int r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "enabled Dhcp4 without Interfaces should fail");
+	CHECK(strstr(err, "Interfaces") != NULL, "error mentions Interfaces: %s", err);
+
+	drcom_appconf_defaults(&c);
+	strncat(c.username, "user", sizeof(c.username) - 1);
+	strncat(c.password, "pass", sizeof(c.password) - 1);
+	c.mac[0] = 0xaa;
+	c.dhcp4_enabled = 1;
+	strncat(c.dhcp4_ifaces[0], "lo", DRCOM_IFACE_MAX - 1);
+	c.n_dhcp4_ifaces = 1;
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "enabled Dhcp4 without Pool should fail");
+	CHECK(strstr(err, "Pool") != NULL, "error mentions Pool: %s", err);
+
+	c.dhcp4_pool_set = 1;
+	c.dhcp4_pool_addr = 0x0a010000u;
+	c.dhcp4_pool_plen = 24;
+	c.dhcp4_lease_sec = 1000;
+	c.dhcp4_renewal_sec = 2000;
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "RenewalTimeSec >= LeaseTimeSec should fail");
+	CHECK(
+		strstr(err, "RenewalTimeSec") != NULL, "error mentions RenewalTimeSec: %s", err);
+
+	c.dhcp4_renewal_sec = 500;
+	c.dhcp4_rebinding_sec = 400;
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "RebindingTimeSec <= RenewalTimeSec should fail");
+	CHECK(strstr(err, "RebindingTimeSec") != NULL,
+		  "error mentions RebindingTimeSec: %s",
+		  err);
+
+	c.dhcp4_rebinding_sec = 600;
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r == 0, "valid Dhcp4 config rejected: %s", err);
+}
+
 int main(void)
 {
 	test_defaults();
@@ -597,6 +723,8 @@ int main(void)
 	test_ipv6_relay_multi_downstream_parse();
 	test_ipv6_relay_extra_prefix_parse();
 	test_ipv6_relay_extra_prefix_validate();
+	test_dhcp4_parse();
+	test_dhcp4_invalid_values();
 
 	if (failures == 0) {
 		printf("test_appconf: PASS\n");

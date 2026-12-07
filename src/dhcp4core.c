@@ -450,21 +450,24 @@ drcom_dhcp4core_result_t drcom_dhcp4core_handle(drcom_dhcp4core_t *c,
 	}
 }
 
-unsigned drcom_dhcp4core_gc(drcom_dhcp4core_t *c, uint64_t now_ms)
+unsigned
+drcom_dhcp4core_gc(drcom_dhcp4core_t *c, uint64_t now_ms, uint32_t *expired, size_t cap)
 {
 	if (!c)
 		return 0;
-	unsigned expired = 0;
+	unsigned n = 0;
 	for (size_t i = 0; i < c->cap; i++) {
 		struct dhcp4_lease *l = &c->leases[i];
 		if (l->state != LEASE_ACTIVE)
 			continue;
 		if (now_ms < l->expires_ms)
 			continue;
+		if (expired && cap > 0 && l->off >= 0)
+			expired[n < cap ? n : cap - 1] = addr_of(c, (size_t)l->off);
 		lease_release_offset(c, l);
-		expired++;
+		n++;
 	}
-	return expired;
+	return n;
 }
 
 unsigned drcom_dhcp4core_active_leases(const drcom_dhcp4core_t *c)

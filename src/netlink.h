@@ -152,6 +152,38 @@ int drcom_netlink_dump_neigh(int ifindex, drcom_neigh_cb_t cb, void *userdata);
  */
 int drcom_netlink_get_linklocal(const char *ifname, struct in6_addr *out);
 
+/* ------------------------------------------------------------------ */
+/* DHCPv4 server support: IPv4 /32 host routes and an address dump.
+ * Used by the [Dhcp4] engine. */
+
+/**
+ * Install or remove an IPv4 /32 host route for @p addr via @p ifindex
+ * (main table, static protocol, metric 1024) — the IPv4 analogue of
+ * drcom_netlink_route_host().  Requires CAP_NET_ADMIN.  Idempotent.
+ *
+ * @param addr Host-order IPv4 address.
+ * @return 0 on success, negative errno on failure.
+ */
+int drcom_netlink_route_host_v4(int ifindex, uint32_t addr, bool add);
+
+/**
+ * Callback invoked once per IPv4 address from the interface dump.
+ *
+ * @param ifindex Interface the address belongs to.
+ * @param addr    Host-order IPv4 address.
+ * @param userdata Caller-supplied opaque pointer.
+ */
+typedef void (*drcom_ipv4_addr_cb_t)(int ifindex, uint32_t addr, void *userdata);
+
+/**
+ * One-shot dump (RTM_GETADDR, family AF_INET) of all IPv4 interface
+ * addresses, invoking @p cb once per address (all interfaces, so a
+ * caller can build its own view).  May be called without root.
+ *
+ * @return 0 on success, negative errno on failure.
+ */
+int drcom_netlink_dump_addr4(drcom_ipv4_addr_cb_t cb, void *userdata);
+
 #ifdef __cplusplus
 }
 #endif

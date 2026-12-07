@@ -237,6 +237,116 @@ static int parse_downstream_list(drcom_appconf_t *c,
 	return 0;
 }
 
+/** Parse one IPv4 address ('a.b.c.d') into host order. */
+static int parse_ipv4(const char *v, uint32_t *out)
+{
+	struct in_addr a;
+	if (!*v || inet_pton(AF_INET, v, &a) != 1)
+		return -EINVAL;
+	*out = ntohl(a.s_addr);
+	return 0;
+}
+
+/** Parse the [Dhcp4] Interfaces list: comma-separated, 1..MAX names. */
+static int
+parse_dhcp4_ifaces(drcom_appconf_t *c, const char *value, char *errbuf, size_t errbuf_sz)
+{
+	char entries[DRCOM_DHCP4_MAX_IFACES][DRCOM_IFACE_MAX];
+	unsigned n = 0;
+	const char *pos = value;
+
+	for (;;) {
+		if (n >= DRCOM_DHCP4_MAX_IFACES)
+			return set_err(errbuf,
+						   errbuf_sz,
+						   "too many Dhcp4 Interfaces entries (max %d)",
+						   DRCOM_DHCP4_MAX_IFACES);
+		int r = iface_list_next(&pos, entries[n], sizeof(entries[n]));
+		if (r == 1)
+			break;
+		if (r < 0)
+			return set_err(errbuf,
+						   errbuf_sz,
+						   "invalid Dhcp4 Interfaces entry near '%s': %s",
+						   pos,
+						   strerror(-r));
+		for (unsigned i = 0; i < n; i++) {
+			if (strcmp(entries[i], entries[n]) == 0)
+				return set_err(errbuf,
+							   errbuf_sz,
+							   "duplicate Dhcp4 Interfaces entry: %s",
+							   entries[n]);
+		}
+		n++;
+	}
+	if (n == 0)
+		return set_err(
+			errbuf, errbuf_sz, "Dhcp4 Interfaces must list at least one interface");
+
+	for (unsigned i = 0; i < n; i++)
+		__builtin_memcpy(c->dhcp4_ifaces[i], entries[i], strlen(entries[i]) + 1);
+	c->n_dhcp4_ifaces = n;
+	return 0;
+}
+
+/** Parse the [Dhcp4] Pool (a.b.c.d/plen, plen 20..30). */
+static int
+parse_dhcp4_pool(drcom_appconf_t *c, const char *value, char *errbuf, size_t errbuf_sz)
+{
+	char buf[64];
+	if (strlen(value) >= sizeof(buf))
+		return set_err(errbuf, errbuf_sz, "Pool too long: %s", value);
+	__builtin_memcpy(buf, value, strlen(value) + 1);
+
+	char *slash = strchr(buf, '/');
+	if (!slash)
+		return set_err(errbuf, errbuf_sz, "Pool must be a.b.c.d/plen: %s", value);
+	*slash = 0;
+	char *end = NULL;
+	errno = 0;
+	unsigned long plen = strtoul(slash + 1, &end, 10);
+	if (errno != 0 || end == slash + 1 || *end != 0 || plen < 20 || plen > 30)
+		return set_err(errbuf, errbuf_sz, "Pool plen must be 20..30: %s", value);
+
+	uint32_t addr;
+	if (parse_ipv4(buf, &addr) != 0)
+		return set_err(errbuf, errbuf_sz, "Pool is not an IPv4 address: %s", value);
+
+	c->dhcp4_pool_addr = addr;
+	c->dhcp4_pool_plen = (uint8_t)plen;
+	c->dhcp4_pool_set = 1;
+	return 0;
+}
+
+/** Parse the [Dhcp4] Dns list: comma-separated IPv4 addresses. */
+static int
+parse_dhcp4_dns(drcom_appconf_t *c, const char *value, char *errbuf, size_t errbuf_sz)
+{
+	uint32_t addrs[DRCOM_DHCP4_MAX_DNS];
+	unsigned n = 0;
+	const char *pos = value;
+
+	for (;;) {
+		char entry[64];
+		int r = iface_list_next(&pos, entry, sizeof(entry));
+		if (r == 1)
+			break;
+		if (r < 0)
+			return set_err(
+				errbuf, errbuf_sz, "invalid Dns entry near '%s': %s", pos, strerror(-r));
+		if (n >= DRCOM_DHCP4_MAX_DNS)
+			return set_err(
+				errbuf, errbuf_sz, "too many Dns entries (max %d)", DRCOM_DHCP4_MAX_DNS);
+		if (parse_ipv4(entry, &addrs[n]) != 0)
+			return set_err(errbuf, errbuf_sz, "Dns is not an IPv4 address: %s", entry);
+		n++;
+	}
+	for (unsigned i = 0; i < n; i++)
+		c->dhcp4_dns[i] = addrs[i];
+	c->n_dhcp4_dns = n;
+	return 0;
+}
+
 void drcom_appconf_defaults(drcom_appconf_t *c)
 {
 	*c = (drcom_appconf_t){0};
@@ -258,6 +368,22 @@ void drcom_appconf_defaults(drcom_appconf_t *c)
 	c->address_ttl_sec = 3600;
 	c->max_addresses = 4096;
 	c->relay_mtu = 1;
+	/* [Dhcp4] defaults (feature disabled by default). */
+	c->dhcp4_enabled = 0;
+	c->n_dhcp4_ifaces = 0;
+	c->dhcp4_pool_set = 0;
+	c->dhcp4_pool_plen = 24;
+	c->dhcp4_lease_sec = 43200;
+	c->dhcp4_renewal_sec = 0;
+	c->dhcp4_rebinding_sec = 0;
+	c->dhcp4_router = 0;
+	c->dhcp4_router_set = 0;
+	c->n_dhcp4_dns = 0;
+	c->dhcp4_domain_name[0] = 0;
+	c->dhcp4_max_leases = 0;
+	strncat(c->dhcp4_lease_file,
+			"/var/lib/jlu-drcom-authd/dhcp4.leases",
+			sizeof(c->dhcp4_lease_file) - 1);
 	strncat(c->server, "auth.jlu.edu.cn", sizeof(c->server) - 1);
 	/* hostname stays empty: resolved from uname() at runtime. */
 }
@@ -473,6 +599,72 @@ int drcom_appconf_set(drcom_appconf_t *c,
 			c->relay_mtu = v;
 			return 0;
 		}
+	} else if (strcmp(section, "Dhcp4") == 0) {
+		if (strcmp(key, "Enabled") == 0) {
+			int v;
+			int r = parse_bool(value, &v);
+			if (r < 0)
+				return set_err(errbuf, errbuf_sz, "invalid Enabled: %s", value);
+			c->dhcp4_enabled = v;
+			return 0;
+		}
+		if (strcmp(key, "Interfaces") == 0)
+			return parse_dhcp4_ifaces(c, value, errbuf, errbuf_sz);
+		if (strcmp(key, "Pool") == 0)
+			return parse_dhcp4_pool(c, value, errbuf, errbuf_sz);
+		if (strcmp(key, "LeaseTimeSec") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || v < 60 || v > 0x7fffffffu)
+				return set_err(
+					errbuf, errbuf_sz, "LeaseTimeSec must be 60..2147483647: %s", value);
+			c->dhcp4_lease_sec = v;
+			return 0;
+		}
+		if (strcmp(key, "RenewalTimeSec") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || v > 0x7fffffffu)
+				return set_err(errbuf, errbuf_sz, "invalid RenewalTimeSec: %s", value);
+			c->dhcp4_renewal_sec = v;
+			return 0;
+		}
+		if (strcmp(key, "RebindingTimeSec") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || v > 0x7fffffffu)
+				return set_err(errbuf, errbuf_sz, "invalid RebindingTimeSec: %s", value);
+			c->dhcp4_rebinding_sec = v;
+			return 0;
+		}
+		if (strcmp(key, "Router") == 0) {
+			uint32_t v;
+			if (parse_ipv4(value, &v) != 0)
+				return set_err(
+					errbuf, errbuf_sz, "Router is not an IPv4 address: %s", value);
+			c->dhcp4_router = v;
+			c->dhcp4_router_set = 1;
+			return 0;
+		}
+		if (strcmp(key, "Dns") == 0)
+			return parse_dhcp4_dns(c, value, errbuf, errbuf_sz);
+		if (strcmp(key, "DomainName") == 0)
+			return copy_str(c->dhcp4_domain_name, sizeof(c->dhcp4_domain_name), value)
+					   ? set_err(errbuf, errbuf_sz, "DomainName too long")
+					   : 0;
+		if (strcmp(key, "MaxLeases") == 0) {
+			unsigned v;
+			int r = parse_uint(value, &v);
+			if (r < 0 || (v != 0 && v < 8))
+				return set_err(
+					errbuf, errbuf_sz, "MaxLeases must be 0 or >= 8: %s", value);
+			c->dhcp4_max_leases = v;
+			return 0;
+		}
+		if (strcmp(key, "LeaseFile") == 0)
+			return copy_str(c->dhcp4_lease_file, sizeof(c->dhcp4_lease_file), value)
+					   ? set_err(errbuf, errbuf_sz, "lease file path too long")
+					   : 0;
 	}
 	/* Unknown keys are silently ignored to allow forward compatibility. */
 	return 0;
@@ -719,6 +911,31 @@ int drcom_appconf_validate(const drcom_appconf_t *c, char *errbuf, size_t errbuf
 		c->extra_prefix_preferred_sec > c->extra_prefix_valid_sec)
 		return set_err(
 			errbuf, errbuf_sz, "ExtraPrefixPreferredSec must be <= ExtraPrefixValidSec");
+
+	/* Dhcp4. */
+	if (c->dhcp4_enabled) {
+		if (c->n_dhcp4_ifaces == 0)
+			return set_err(errbuf, errbuf_sz, "Dhcp4.Enabled requires Interfaces");
+		for (unsigned i = 0; i < c->n_dhcp4_ifaces; i++) {
+			const char *ifn = c->dhcp4_ifaces[i];
+			uint8_t mac[6];
+			if (drcom_get_mac(ifn, mac) < 0)
+				return set_err(errbuf,
+							   errbuf_sz,
+							   "Dhcp4 interface '%s' not found or has no MAC",
+							   ifn);
+		}
+		if (!c->dhcp4_pool_set)
+			return set_err(errbuf, errbuf_sz, "Dhcp4.Enabled requires Pool");
+		if (c->dhcp4_renewal_sec != 0 && c->dhcp4_renewal_sec >= c->dhcp4_lease_sec)
+			return set_err(errbuf, errbuf_sz, "RenewalTimeSec must be < LeaseTimeSec");
+		if (c->dhcp4_rebinding_sec != 0 &&
+			(c->dhcp4_rebinding_sec <= c->dhcp4_renewal_sec ||
+			 c->dhcp4_rebinding_sec >= c->dhcp4_lease_sec))
+			return set_err(errbuf,
+						   errbuf_sz,
+						   "RebindingTimeSec must be RenewalTimeSec..LeaseTimeSec");
+	}
 
 	return 0;
 }

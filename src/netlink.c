@@ -587,3 +587,111 @@ int drcom_netlink_get_linklocal(const char *ifname, struct in6_addr *out)
 	close(fd);
 	return rc;
 }
+
+int drcom_netlink_route_host_v4(int ifindex, uint32_t addr, bool add)
+{
+	if (ifindex <= 0)
+		return -EINVAL;
+
+	uint32_t dst = htonl(addr);
+	struct nl_req_buf b = {0};
+	b.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
+	b.nh.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE;
+	b.nh.nlmsg_flags =
+		NLM_F_REQUEST | NLM_F_ACK | (add ? (NLM_F_CREATE | NLM_F_REPLACE) : 0);
+	b.nh.nlmsg_seq = ++nl_seq;
+	b.u.rt.rtm_family = AF_INET;
+	b.u.rt.rtm_dst_len = 32;
+	b.u.rt.rtm_table = RT_TABLE_MAIN;
+	b.u.rt.rtm_protocol = RTPROT_STATIC;
+	b.u.rt.rtm_scope = RT_SCOPE_UNIVERSE;
+	b.u.rt.rtm_type = RTN_UNICAST;
+
+	static const uint32_t metric = 1024;
+	int r = req_append_attr(&b, RTA_DST, &dst, sizeof(dst));
+	if (r == 0)
+		r = req_append_attr(&b, RTA_OIF, &ifindex, sizeof(ifindex));
+	if (r == 0)
+		r = req_append_attr(&b, RTA_PRIORITY, &metric, sizeof(metric));
+	if (r < 0)
+		return r;
+
+	int fd = nl_request_socket();
+	if (fd < 0)
+		return fd;
+	r = nl_talk(fd, &b, !add);
+	close(fd);
+	return r;
+}
+
+int drcom_netlink_dump_addr4(drcom_ipv4_addr_cb_t cb, void *userdata)
+{
+	if (!cb)
+		return -EINVAL;
+
+	struct nl_req_buf b = {0};
+	b.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg));
+	b.nh.nlmsg_type = RTM_GETADDR;
+	b.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	b.nh.nlmsg_seq = ++nl_seq;
+	b.u.ifa.ifa_family = AF_INET;
+
+	int fd = nl_request_socket();
+	if (fd < 0)
+		return fd;
+
+	int rc = 0;
+	if (send(fd, &b, b.nh.nlmsg_len, 0) < 0) {
+		rc = -errno;
+		close(fd);
+		return rc;
+	}
+
+	for (;;) {
+		uint8_t buf[8192];
+		ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		if (n < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK)
+				break; /* dump finished without NLMSG_DONE seen */
+			rc = -errno;
+			break;
+		}
+
+		bool done = false;
+		for (const struct nlmsghdr *nh = (const struct nlmsghdr *)buf;
+			 NLMSG_OK(nh, (size_t)n);
+			 nh = NLMSG_NEXT(nh, n)) {
+			if (nh->nlmsg_type == NLMSG_DONE) {
+				done = true;
+				break;
+			}
+			if (nh->nlmsg_type == NLMSG_ERROR) {
+				const struct nlmsgerr *err = (const struct nlmsgerr *)NLMSG_DATA(nh);
+				rc = err->error != 0 ? err->error : -EIO;
+				done = true;
+				break;
+			}
+			if (nh->nlmsg_type != RTM_NEWADDR)
+				continue;
+
+			const struct ifaddrmsg *ifa = (const struct ifaddrmsg *)NLMSG_DATA(nh);
+			if (ifa->ifa_family != AF_INET)
+				continue;
+
+			/* IPv4 carries the local address in IFA_LOCAL. */
+			const struct rtattr *rta = (const struct rtattr *)IFA_RTA(ifa);
+			size_t remaining = IFA_PAYLOAD(nh);
+			for (; RTA_OK(rta, remaining); rta = RTA_NEXT(rta, remaining)) {
+				if (rta->rta_type != IFA_LOCAL || RTA_PAYLOAD(rta) != sizeof(uint32_t))
+					continue;
+				uint32_t be;
+				memcpy(&be, RTA_DATA(rta), sizeof(be));
+				cb((int)ifa->ifa_index, ntohl(be), userdata);
+			}
+		}
+		if (done)
+			break;
+	}
+	close(fd);
+	return rc;
+}

@@ -121,9 +121,18 @@ drcom_dhcp4core_result_t drcom_dhcp4core_handle(drcom_dhcp4core_t *core,
 												const drcom_dhcp4_request_t *req,
 												uint64_t now_ms);
 
-/** Expire active leases past their deadline; their offsets become free
- *  but stay remembered for their clients.  Returns the number expired. */
-unsigned drcom_dhcp4core_gc(drcom_dhcp4core_t *core, uint64_t now_ms);
+/**
+ * Expire active leases past their deadline; their offsets become free
+ * but stay remembered for their clients.  Up to @p cap expired
+ * addresses are written to @p expired (so the engine can drop their
+ * /32 routes); @p expired may be NULL.
+ *
+ * @return the number of leases expired.
+ */
+unsigned drcom_dhcp4core_gc(drcom_dhcp4core_t *core,
+							uint64_t now_ms,
+							uint32_t *expired,
+							size_t cap);
 
 /** Number of active leases. */
 unsigned drcom_dhcp4core_active_leases(const drcom_dhcp4core_t *core);
