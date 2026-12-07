@@ -52,7 +52,12 @@ def encode_opts(pairs):
     return bytes(out)
 
 
-def build_msg(xid, chaddr, opts, ciaddr=0, flags=0x8000):
+def build_msg(xid, chaddr, opts, ciaddr=0, flags=0):
+    # flags = 0 (like busybox udhcpc): replies arrive L2-unicast to our
+    # chaddr and IP-unicast to yiaddr, which address-less stacks reliably
+    # deliver (RFC 2131 4.1 table 3). A broadcast flag would make the
+    # server send to 255.255.255.255, which a namespace without any IPv4
+    # address yet cannot locally route.
     head = struct.pack("!BBBBIHHIIII", 1, 1, 6, 0, xid, 0, flags,
                        ciaddr, 0, 0, 0)
     head += chaddr  # 16 bytes (MAC + zero padding), already padded
