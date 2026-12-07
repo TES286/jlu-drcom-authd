@@ -73,7 +73,8 @@ enum ndp_slot_state {
 /** One learned downstream address, on the LAN it was learned on. */
 struct ndp_addr_entry {
 	uint8_t state;	/* enum ndp_slot_state */
-	bool installed; /* proxy + route present in the kernel */
+	bool installed; /* route (and maybe proxy) present in the kernel */
+	bool proxied;	/* NTF_PROXY installed on the WAN (relayed prefixes only) */
 	struct in6_addr addr;
 	int lan_idx;				  /* index into drcom_ndp.lans */
 	uint64_t last_seen_ms;		  /* SLOT_USED only */
@@ -165,6 +166,9 @@ struct drcom_ndp {
 	struct ndp_probe probes[ND_PROBE_SLOTS];
 	struct ndp_pending pendings[ND_PENDING_SLOTS];
 
+	/** Per-extra-prefix "shadowed by a relayed prefix" note already logged. */
+	bool extra_dup_logged[DRCOM_IPV6_MAX_EXTRA_PREFIXES];
+
 	char status_buf[128];
 };
 
@@ -249,6 +253,63 @@ static bool addr_in_prefixes(const drcom_ndp_t *n, const struct in6_addr *a)
 	return false;
 }
 
+/** True when @p a falls inside any configured extra prefix. */
+static bool addr_in_extra_prefixes(const drcom_ndp_t *n, const struct in6_addr *a)
+{
+	for (unsigned i = 0; i < n->conf.n_extra_prefixes; i++) {
+		const struct in6_addr *p = &n->conf.extra_prefixes[i];
+		unsigned plen = n->conf.extra_prefix_lens[i];
+		if (plen > 128)
+			continue;
+		unsigned full = plen / 8;
+		unsigned rem = plen % 8;
+		if (memcmp(a->s6_addr, p->s6_addr, full) != 0)
+			continue;
+		if (rem == 0)
+			return true;
+		uint8_t mask = (uint8_t)(0xffu << (8 - rem));
+		if ((a->s6_addr[full] & mask) == (p->s6_addr[full] & mask))
+			return true;
+	}
+	return false;
+}
+
+/** True when @p a falls inside any prefix we advertise (relayed or extra);
+ *  the learning scope. */
+static bool addr_advertised(const drcom_ndp_t *n, const struct in6_addr *a)
+{
+	return addr_in_prefixes(n, a) || addr_in_extra_prefixes(n, a);
+}
+
+/** True when the engine has something to advertise on a LAN right now:
+ *  relayed campus prefixes (while authenticated and the upstream router
+ *  is alive) and/or configured extra prefixes (auth-independent). */
+static bool have_advertised_content(const drcom_ndp_t *n)
+{
+	if (n->conf.n_extra_prefixes > 0)
+		return true;
+	return n->enabled && n->upstream_alive;
+}
+
+/** True when two prefixes cover overlapping address ranges. */
+static bool prefixes_overlap(const struct in6_addr *a,
+							 uint8_t plen_a,
+							 const struct in6_addr *b,
+							 uint8_t plen_b)
+{
+	uint8_t plen = plen_a < plen_b ? plen_a : plen_b;
+	if (plen == 0)
+		return true;
+	unsigned full = plen / 8;
+	unsigned rem = plen % 8;
+	if (memcmp(a->s6_addr, b->s6_addr, full) != 0)
+		return false;
+	if (rem == 0)
+		return true;
+	uint8_t mask = (uint8_t)(0xffu << (8 - rem));
+	return (a->s6_addr[full] & mask) == (b->s6_addr[full] & mask);
+}
+
 /* ---- address table ---- */
 
 static uint64_t addr_hash(const struct in6_addr *a)
@@ -294,17 +355,30 @@ addr_find_slot(drcom_ndp_t *n, const struct in6_addr *a, int lan_idx)
 
 static void addr_install(drcom_ndp_t *n, struct ndp_addr_entry *e);
 
+/** When should @p e hold kernel state right now: relayed-prefix
+ *  addresses only while authenticated (campus reachability); extra-
+ *  prefix addresses whenever the engine runs (intra-LAN routing). */
+static bool addr_wants_install(const drcom_ndp_t *n, const struct ndp_addr_entry *e)
+{
+	if (addr_in_prefixes(n, &e->addr))
+		return n->enabled;
+	return n->started;
+}
+
 /** Learn/refresh @p a as a downstream address living on LAN @p lan_idx;
- *  installs kernel state when the relay is enabled.  The table is keyed
- *  by (addr, LAN): a host that moves between segments simply creates a
- *  new entry; the old one expires via the normal TTL/GC. */
+ *  installs kernel state when appropriate (relayed-prefix addresses
+ *  once the relay is enabled — campus reachability needs authentication;
+ *  extra-prefix addresses always — they keep the LAN talking to itself
+ *  through auth blips).  The table is keyed by (addr, LAN): a host that
+ *  moves between segments simply creates a new entry; the old one
+ *  expires via the normal TTL/GC. */
 static void addr_learn(drcom_ndp_t *n, const struct in6_addr *a, int lan_idx)
 {
 	struct ndp_addr_entry *e = addr_find_slot(n, a, lan_idx);
 	if (e) {
 		e->last_seen_ms = now_ms();
 		e->refresh_deadline_ms = 0;
-		if (n->enabled && !e->installed)
+		if (!e->installed && addr_wants_install(n, e))
 			addr_install(n, e);
 		return;
 	}
@@ -333,7 +407,7 @@ static void addr_learn(drcom_ndp_t *n, const struct in6_addr *a, int lan_idx)
 			slot->last_seen_ms = now_ms();
 			n->addr_count++;
 			drcom_log_debug("ipv6 relay: learned downstream address");
-			if (n->enabled)
+			if (addr_wants_install(n, slot))
 				addr_install(n, slot);
 			return;
 		}
@@ -361,9 +435,13 @@ static void addr_uninstall(drcom_ndp_t *n, struct ndp_addr_entry *e)
 	if (!e->installed)
 		return;
 	/* Kernel state is shared per address: only the last owning entry
-	 *  for an address may remove it. */
+	 *  for an address may remove it.  Extra-prefix addresses carry a
+	 *  /128 route only; relayed-prefix addresses also own the WAN-side
+	 *  NTF_PROXY entry. */
 	if (!addr_has_installed_sibling(n, e)) {
-		int r1 = drcom_netlink_neigh_proxy(n->up_idx, &e->addr, false);
+		int r1 = 0;
+		if (e->proxied)
+			r1 = drcom_netlink_neigh_proxy(n->up_idx, &e->addr, false);
 		int r2 = drcom_netlink_route_host(n->lans[e->lan_idx].ifidx, &e->addr, false);
 		if (r1 < 0 || r2 < 0)
 			drcom_log_warn("ipv6 relay: removing state for a host failed: proxy=%d "
@@ -372,11 +450,17 @@ static void addr_uninstall(drcom_ndp_t *n, struct ndp_addr_entry *e)
 						   r2);
 	}
 	e->installed = false;
+	e->proxied = false;
 }
 
 static void addr_install(drcom_ndp_t *n, struct ndp_addr_entry *e)
 {
-	int r1 = drcom_netlink_neigh_proxy(n->up_idx, &e->addr, true);
+	/* Only relayed prefixes are proxied upstream: nobody on the WAN
+	 *  can route to our extra (e.g. ULA) prefixes. */
+	bool want_proxy = addr_in_prefixes(n, &e->addr);
+	int r1 = 0;
+	if (want_proxy)
+		r1 = drcom_netlink_neigh_proxy(n->up_idx, &e->addr, true);
 	int r2 = drcom_netlink_route_host(n->lans[e->lan_idx].ifidx, &e->addr, true);
 	if (r1 < 0 || r2 < 0) {
 		drcom_log_warn(
@@ -384,6 +468,7 @@ static void addr_install(drcom_ndp_t *n, struct ndp_addr_entry *e)
 		return;
 	}
 	e->installed = true;
+	e->proxied = want_proxy;
 }
 
 static void addr_remove_entry(drcom_ndp_t *n, struct ndp_addr_entry *e)
@@ -409,6 +494,7 @@ static struct ndp_probe *probe_find(drcom_ndp_t *n, const struct in6_addr *targe
 static void
 probe_send_ns_on(drcom_ndp_t *n, struct ndp_lan *l, const struct in6_addr *target)
 {
+	(void)n; /* state lives on the LAN */
 	if (!l->have_ll)
 		return;
 	uint8_t ns[64];
@@ -557,39 +643,114 @@ static void probes_clear(drcom_ndp_t *n)
 
 /* ---- RA construction ---- */
 
-/** Build the RA we advertise on @p l's LAN, with lifetimes decayed since
- *  the last upstream RA (or zeroed when invalidating, RFC 4862 5.5.3).
- *  The SLLA carries this LAN's MAC. */
-static size_t build_relayed_ra(
-	drcom_ndp_t *n, struct ndp_lan *l, uint8_t *out, size_t cap, bool invalidate)
+/** What an outgoing RA carries. */
+enum ndp_ra_mode {
+	/** Normal: relayed PIOs (decayed lifetimes) + extra PIOs. */
+	RA_NORMAL,
+	/** Auth lost / upstream expired: relayed PIOs deprecated
+	 *  (lifetime 0), extra PIOs alive (intra-LAN routing stays). */
+	RA_DEPRECATE_RELAYED,
+	/** Shutdown: everything deprecated, router lifetime 0. */
+	RA_INVALIDATE_ALL,
+};
+
+/** Router lifetime for an RA that carries no relayed PIO: the configured
+ *  override, else 3 x MaxRtrAdvInterval capped at 9000 (RFC 4861 6.2.1
+ *  sanity bound), so an extras-only router stays a default router. */
+static uint16_t extras_router_lifetime(const drcom_ndp_t *n)
 {
+	if (n->conf.router_lifetime_sec)
+		return (uint16_t)(n->conf.router_lifetime_sec > ND_ROUTER_LIFETIME_MAX
+							  ? ND_ROUTER_LIFETIME_MAX
+							  : n->conf.router_lifetime_sec);
+	uint64_t guess = (uint64_t)n->conf.ra_max_interval_sec * 3;
+	return (uint16_t)(guess > ND_ROUTER_LIFETIME_MAX ? ND_ROUTER_LIFETIME_MAX : guess);
+}
+
+/** Build the RA we advertise on @p l's LAN.  Relayed PIOs carry lifetimes
+ *  decayed since the last upstream RA (or zeroed when deprecating,
+ *  RFC 4862 5.5.3); extra prefixes are appended with their configured
+ *  lifetimes (zeroed on shutdown), except when an upstream PIO already
+ *  covers them (the relayed one wins, logged once).  The SLLA carries
+ *  this LAN's MAC. */
+static size_t build_relayed_ra(
+	drcom_ndp_t *n, struct ndp_lan *l, uint8_t *out, size_t cap, enum ndp_ra_mode mode)
+{
+	bool include_relayed =
+		(mode == RA_NORMAL) ? (n->enabled && n->upstream_alive) : n->upstream_seen;
 	drcom_icmp6_ra_info_t ra = n->ra;
+	if (!include_relayed)
+		ra.n_prefixes = 0;
 
 	uint16_t lifetime;
-	if (n->conf.router_lifetime_sec) {
-		lifetime = (uint16_t)(n->conf.router_lifetime_sec > ND_ROUTER_LIFETIME_MAX
-								  ? ND_ROUTER_LIFETIME_MAX
-								  : n->conf.router_lifetime_sec);
+	if (mode == RA_INVALIDATE_ALL) {
+		lifetime = 0;
+	} else if (include_relayed && mode == RA_NORMAL) {
+		if (n->conf.router_lifetime_sec) {
+			lifetime = (uint16_t)(n->conf.router_lifetime_sec > ND_ROUTER_LIFETIME_MAX
+									  ? ND_ROUTER_LIFETIME_MAX
+									  : n->conf.router_lifetime_sec);
+		} else {
+			lifetime =
+				(n->upstream_lifetime > ND_ROUTER_LIFETIME_MAX ? ND_ROUTER_LIFETIME_MAX
+															   : n->upstream_lifetime);
+		}
+	} else if (mode == RA_NORMAL) {
+		lifetime = extras_router_lifetime(n); /* extras-only router */
 	} else {
-		lifetime = invalidate ? 0
-							  : (n->upstream_lifetime > ND_ROUTER_LIFETIME_MAX
-									 ? ND_ROUTER_LIFETIME_MAX
-									 : n->upstream_lifetime);
+		/* Deprecating relayed PIOs: keep routing for the extras-only
+		 *  LAN, or fully deprecate when we advertise nothing else. */
+		lifetime = n->conf.n_extra_prefixes > 0 ? extras_router_lifetime(n) : 0;
 	}
 	ra.router_lifetime = lifetime;
 
-	uint64_t elapsed_s = invalidate ? 0 : (now_ms() - n->last_ra_ms) / 1000;
+	uint64_t elapsed_s = (mode == RA_NORMAL) ? (now_ms() - n->last_ra_ms) / 1000 : 0;
 	for (unsigned i = 0; i < ra.n_prefixes; i++) {
-		if (invalidate) {
-			ra.prefixes[i].valid_lifetime = 0;
-			ra.prefixes[i].preferred_lifetime = 0;
-		} else {
+		if (mode == RA_NORMAL) {
 			uint64_t v = ra.prefixes[i].valid_lifetime;
 			uint64_t p = ra.prefixes[i].preferred_lifetime;
 			ra.prefixes[i].valid_lifetime = (uint32_t)(v > elapsed_s ? v - elapsed_s : 0);
 			ra.prefixes[i].preferred_lifetime =
 				(uint32_t)(p > elapsed_s ? p - elapsed_s : 0);
+		} else {
+			ra.prefixes[i].valid_lifetime = 0;
+			ra.prefixes[i].preferred_lifetime = 0;
 		}
+	}
+
+	/* Extra prefixes, deduplicated against the relayed PIOs. */
+	drcom_icmp6_extra_prefix_t extras[DRCOM_IPV6_MAX_EXTRA_PREFIXES];
+	unsigned n_extras = 0;
+	for (unsigned i = 0; i < n->conf.n_extra_prefixes; i++) {
+		const struct in6_addr *p = &n->conf.extra_prefixes[i];
+		uint8_t plen = n->conf.extra_prefix_lens[i];
+		bool shadowed = false;
+		for (unsigned k = 0; k < ra.n_prefixes; k++) {
+			if (prefixes_overlap(
+					p, plen, &ra.prefixes[k].prefix, ra.prefixes[k].prefix_len)) {
+				shadowed = true;
+				break;
+			}
+		}
+		if (shadowed) {
+			if (!n->extra_dup_logged[i]) {
+				n->extra_dup_logged[i] = true;
+				drcom_log_info("ipv6 relay: extra prefix shadowed by a "
+							   "relayed upstream prefix; skipping it");
+			}
+			continue;
+		}
+		n->extra_dup_logged[i] = false;
+		extras[n_extras].prefix = *p;
+		extras[n_extras].prefix_len = plen;
+		if (mode == RA_INVALIDATE_ALL) {
+			extras[n_extras].valid_lifetime = 0;
+			extras[n_extras].preferred_lifetime = 0;
+		} else {
+			extras[n_extras].valid_lifetime = n->conf.extra_prefix_valid_sec;
+			extras[n_extras].preferred_lifetime = n->conf.extra_prefix_preferred_sec;
+		}
+		n_extras++;
 	}
 
 	drcom_icmp6_ra_build_opts_t opts = {
@@ -599,6 +760,8 @@ static size_t build_relayed_ra(
 		.relay_mtu = n->conf.relay_mtu != 0,
 		.include_slla = true,
 		.slla = l->mac,
+		.extra_prefixes = extras,
+		.n_extra_prefixes = n_extras,
 	};
 	return drcom_icmp6_build_ra(out, cap, &ra, &opts);
 }
@@ -637,12 +800,13 @@ static int icmp6_send_on(int fd,
 static int
 send_ra(drcom_ndp_t *n, struct ndp_lan *l, bool mcast, const struct in6_addr *to)
 {
-	if (!n->started || !n->enabled || !n->upstream_seen || l->router_seen || !l->link ||
-		!l->have_ll)
+	if (!n->started || l->router_seen || !l->link || !l->have_ll)
+		return -ESTALE;
+	if (!have_advertised_content(n))
 		return -ESTALE;
 
 	uint8_t buf[ND_MAX_PACKET];
-	size_t len = build_relayed_ra(n, l, buf, sizeof(buf), false);
+	size_t len = build_relayed_ra(n, l, buf, sizeof(buf), RA_NORMAL);
 	if (!len)
 		return -EMSGSIZE;
 
@@ -663,12 +827,17 @@ send_ra(drcom_ndp_t *n, struct ndp_lan *l, bool mcast, const struct in6_addr *to
 	return r;
 }
 
-/** One lifetime-0 RA on every LAN to deprecate the advertised prefixes
- *  (RFC 4861 6.2.5). */
-static void send_invalidation_ra(drcom_ndp_t *n)
+/** One RA on every LAN in @p mode: deprecate the relayed prefixes when
+ *  the session or the upstream router dies (extras stay alive), or
+ *  deprecate everything on shutdown (RFC 4861 6.2.5, RFC 4862 5.5.3). */
+static void send_invalidation_ra(drcom_ndp_t *n, enum ndp_ra_mode mode)
 {
-	if (!n->started || !n->upstream_seen)
+	if (!n->started)
 		return;
+	if (mode == RA_DEPRECATE_RELAYED && !n->upstream_seen)
+		return; /* nothing relayed to deprecate; extras continue */
+	if (mode == RA_INVALIDATE_ALL && !n->upstream_seen && n->conf.n_extra_prefixes == 0)
+		return; /* never advertised anything */
 
 	uint8_t buf[ND_MAX_PACKET];
 	static const struct in6_addr all_nodes = {
@@ -678,7 +847,7 @@ static void send_invalidation_ra(drcom_ndp_t *n)
 		struct ndp_lan *l = &n->lans[i];
 		if (!l->link || !l->have_ll)
 			continue;
-		size_t len = build_relayed_ra(n, l, buf, sizeof(buf), true);
+		size_t len = build_relayed_ra(n, l, buf, sizeof(buf), mode);
 		if (!len)
 			continue;
 		int r = icmp6_send_on(l->icmp_fd, l->ifidx, &l->ll, &all_nodes, buf, len);
@@ -723,7 +892,9 @@ static int on_ra_jitter(sd_event_source *s, uint64_t usec, void *userdata);
 static void
 schedule_ra_on(drcom_ndp_t *n, struct ndp_lan *l, bool mcast, const struct in6_addr *to)
 {
-	if (!n->started || !n->enabled || !n->upstream_seen || l->router_seen)
+	if (!n->started || l->router_seen)
+		return;
+	if (!have_advertised_content(n))
 		return;
 	if (mcast && now_ms() - l->last_mcast_ra_ms < ND_MIN_DELAY_BETWEEN_RAS_MS)
 		return; /* rate limited: the periodic RA carries the state */
@@ -941,10 +1112,10 @@ handle_down_icmp_msg(drcom_ndp_t *n, struct ndp_lan *l, const struct icmp6_rx *r
 		if (r < 0)
 			return;
 
-		if (!IN6_IS_ADDR_UNSPECIFIED(&rx->src) && addr_in_prefixes(n, &rx->src))
+		if (!IN6_IS_ADDR_UNSPECIFIED(&rx->src) && addr_advertised(n, &rx->src))
 			addr_learn(n, &rx->src, (int)l->idx);
 
-		if (n->enabled && n->upstream_seen) {
+		if (n->enabled || n->conf.n_extra_prefixes > 0) {
 			if (IN6_IS_ADDR_UNSPECIFIED(&rx->src))
 				schedule_ra_on(n, l, true, NULL); /* RFC 4861 6.2.6 */
 			else
@@ -1018,12 +1189,17 @@ static void handle_tap_ns(drcom_ndp_t *n,
 
 	if (IN6_IS_ADDR_UNSPECIFIED(&ip->src)) {
 		/* DAD from a downstream host: learn the claimed address. */
-		if (!is_up && addr_in_prefixes(n, &target))
+		if (!is_up && addr_advertised(n, &target))
 			addr_learn(n, &target, (int)lan->idx);
 		return;
 	}
 
 	if (is_up) {
+		/* Only relayed prefixes are proxied upstream: nobody on the
+		 *  WAN can route to our extra (e.g. ULA) prefixes. */
+		if (!addr_in_prefixes(n, &target))
+			return;
+
 		bool mcast = IN6_IS_ADDR_MULTICAST(&ip->dst);
 		struct ndp_addr_entry *e = addr_find_by_addr(n, &target);
 
@@ -1048,7 +1224,7 @@ static void handle_tap_ns(drcom_ndp_t *n,
 			probe_start(n, -1, &target, &ip->src);
 	} else {
 		/* NS from a downstream host: learn its source address. */
-		if (addr_in_prefixes(n, &ip->src))
+		if (addr_advertised(n, &ip->src))
 			addr_learn(n, &ip->src, (int)lan->idx);
 	}
 }
@@ -1143,7 +1319,7 @@ static void on_neigh_event(int ifindex,
 		return; /* incomplete/failed entries say nothing about liveness */
 	}
 
-	if (addr_is_global(addr) && addr_in_prefixes(n, addr))
+	if (addr_is_global(addr) && addr_advertised(n, addr))
 		addr_learn(n, addr, (int)l->idx);
 }
 
@@ -1162,7 +1338,7 @@ static void on_dump_entry(int ifindex,
 	struct ndp_lan *l = lan_by_ifindex(n, ifindex);
 	if (!l)
 		return;
-	if (addr_is_global(addr) && addr_in_prefixes(n, addr))
+	if (addr_is_global(addr) && addr_advertised(n, addr))
 		addr_learn(n, addr, (int)l->idx);
 }
 
@@ -1174,18 +1350,20 @@ static int on_tick(sd_event_source *s, uint64_t usec, void *userdata)
 	drcom_ndp_t *n = userdata;
 	uint64_t now = now_ms();
 
-	/* Upstream router expiry (grace of one tick window). */
+	/* Upstream router expiry (grace of one tick window): deprecate the
+	 *  relayed prefixes; configured extras stay alive. */
 	if (n->upstream_alive && n->upstream_lifetime > 0 &&
 		now - n->last_ra_ms > (uint64_t)n->upstream_lifetime * 1000 + 5000) {
 		n->upstream_alive = false;
 		drcom_log_notice("ipv6 relay: upstream router lifetime expired");
 		if (n->enabled)
-			send_invalidation_ra(n);
+			send_invalidation_ra(n, RA_DEPRECATE_RELAYED);
 	}
 
-	/* Periodic safety RAs while the upstream is alive, per LAN with
-	 *  independent jitter. */
-	if (n->enabled && n->upstream_alive) {
+	/* Periodic safety RAs: relayed PIOs while authenticated and the
+	 *  upstream router is alive; extras whenever the engine runs.
+	 *  Per LAN, with independent jitter. */
+	if (have_advertised_content(n)) {
 		for (unsigned i = 0; i < n->n_lans; i++) {
 			struct ndp_lan *l = &n->lans[i];
 			if (now < l->next_periodic_ra_ms)
@@ -1584,8 +1762,8 @@ int drcom_ndp_stop(drcom_ndp_t *n)
 	if (!n)
 		return 0;
 
-	if (n->enabled && n->upstream_seen)
-		(void)send_invalidation_ra(n);
+	if (n->enabled || n->conf.n_extra_prefixes > 0)
+		send_invalidation_ra(n, RA_INVALIDATE_ALL);
 
 	/* Remove every installed kernel proxy/route state. */
 	for (size_t i = 0; i < n->addr_cap; i++) {
@@ -1674,13 +1852,20 @@ void drcom_ndp_set_enabled(drcom_ndp_t *n, bool enabled)
 	if (!n->enabled)
 		return;
 	n->enabled = false;
-	drcom_log_notice("ipv6 relay: disabled (withdrawing advertisements)");
+	drcom_log_notice("ipv6 relay: disabled (withdrawing campus advertisements)");
 
-	if (n->upstream_seen)
-		(void)send_invalidation_ra(n);
+	/* Deprecate the relayed prefixes; configured extras stay alive so
+	 *  intra-LAN routing survives the auth blip. */
+	send_invalidation_ra(n, RA_DEPRECATE_RELAYED);
+
+	/* Drop the campus path (proxy + route) for relayed-prefix hosts;
+	 * extra-prefix host routes stay for intra-LAN traffic. */
 	for (size_t i = 0; i < n->addr_cap; i++) {
-		if (n->addrs[i].state == SLOT_USED)
-			addr_uninstall(n, &n->addrs[i]);
+		struct ndp_addr_entry *e = &n->addrs[i];
+		if (e->state != SLOT_USED || !e->installed)
+			continue;
+		if (addr_in_prefixes(n, &e->addr))
+			addr_uninstall(n, e);
 	}
 	probes_clear(n);
 	n->upstream_alive = false;

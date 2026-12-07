@@ -2,23 +2,30 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """End-to-end test for the IPv6Relay feature (requires root + netns).
 
-Topology (three network namespaces; radvd is the "reference router"
+Topology (four network namespaces; radvd is the "reference router"
 acting as the campus upstream, the mock Drcom server provides the
-authentication so the relay's ONLINE gating is exercised for real):
+authentication so the relay's ONLINE gating is exercised for real;
+the router serves TWO downstream LANs and one extra ULA prefix):
 
     netns "up"  [radvd + mock drcom server]        netns "host"
       wan-up  <----veth---->  wan-rtr  (daemon)  lan-rtr <----veth----> lan-host
-    2001:db8:1:2::1/64 + 10.0.12.1/24            accept_ra=1 (end host)
+                             lan2-rtr <---veth---> lan2-host    netns "host2"
+    2001:db8:1:2::1/64 + 10.0.12.1/24             accept_ra=1 (end hosts)
+    extra prefix: fd12:3456:789a::/64
 
 Asserts:
   1. the router's WAN SLAACs an address from radvd (accept_ra=2);
-  2. the host SLAACs an address in the same /64 from the re-originated RA
-     and installs a default route through the router;
-  3. the daemon installed the /128 host route via the LAN;
-  4. upstream ping to the host resolves through the NTF_PROXY entry
-     (neighbor table on "up" shows the router's WAN MAC);
-  5. host -> upstream ping works (kernel forwarding both ways);
-  6. SIGTERM withdraws: the host loses its default route (lifetime-0 RA).
+  2. both hosts SLAAC an address in the same /64 from the re-originated
+     RAs and install a default route through the router;
+  3. both hosts SLAAC an address in the extra ULA prefix (A bit kept);
+  4. the RAs on each LAN carry that LAN's MAC as SLLA (per-LAN SLLA);
+  5. the daemon installed the /128 host routes via the right LANs
+     (route lookups resolve through each host's segment);
+  6. upstream pings to both hosts resolve through the NTF_PROXY entry;
+  7. cross-segment ULA ping works both ways (per-LAN /128 routes);
+  8. host -> upstream ping works (kernel forwarding both ways);
+  9. SIGTERM withdraws: both hosts lose the default route and the ULA
+     addresses are deprecated (lifetime-0 RA on both prefix sets).
 
 Run: sudo python3 tests/e2e/ipv6_relay.py /path/to/jlu-drcom-authd
 """
@@ -36,6 +43,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = "2001:db8:1:2::"
 # Prefix as it appears inside actual addresses ("2001:db8:1:2:xxxx...").
 NET_PREFIX = "2001:db8:1:2:"
+ULA_NET_PREFIX = "fd12:3456:789a:"
 UP4 = "10.0.12.1/24"
 PORT = 61440
 
@@ -78,28 +86,34 @@ class Rig:
         self.lan_tcpdump = None
         self.rtr_wan_tcpdump = None
         self.rtr_lan_tcpdump = None
+        self.rtr_lan2_tcpdump = None
         self.tcpdump_file = None
         self.lan_tcpdump_file = None
         self.rtr_wan_tcpdump_file = None
         self.rtr_lan_tcpdump_file = None
+        self.rtr_lan2_tcpdump_file = None
         self.tmp = tempfile.mkdtemp(prefix="drcom-ipv6-e2e-")
         self.radvd_conf = os.path.join(self.tmp, "radvd.conf")
         self.daemon_conf = os.path.join(self.tmp, "daemon.conf")
 
     def setup(self):
-        for name in ("up", "rtr", "host"):
+        for name in ("up", "rtr", "host", "host2"):
             run(["ip", "netns", "add", name])
             ns(name, "ip", "link", "set", "lo", "up")
 
         run(["ip", "link", "add", "wan-up", "type", "veth", "peer", "name", "wan-rtr"])
         run(["ip", "link", "add", "lan-rtr", "type", "veth", "peer", "name", "lan-host"])
+        run(["ip", "link", "add", "lan2-rtr", "type", "veth", "peer", "name", "lan2-host"])
         # Move each end into its namespace *before* configuring it there.
         run(["ip", "link", "set", "wan-up", "netns", "up"])
         run(["ip", "link", "set", "wan-rtr", "netns", "rtr"])
         run(["ip", "link", "set", "lan-rtr", "netns", "rtr"])
         run(["ip", "link", "set", "lan-host", "netns", "host"])
+        run(["ip", "link", "set", "lan2-rtr", "netns", "rtr"])
+        run(["ip", "link", "set", "lan2-host", "netns", "host2"])
         for nsname, dev in (("up", "wan-up"), ("rtr", "wan-rtr"),
-                            ("rtr", "lan-rtr"), ("host", "lan-host")):
+                            ("rtr", "lan-rtr"), ("host", "lan-host"),
+                            ("rtr", "lan2-rtr"), ("host2", "lan2-host")):
             ns(nsname, "ip", "link", "set", "dev", dev, "up")
 
         # Upstream side: campus router address + IPv4 for the Drcom auth UDP.
@@ -190,6 +204,11 @@ class Rig:
                 ["ip", "netns", "exec", "rtr", "tcpdump", "-n", "-vv", "-l",
                  "-i", "lan-rtr", "icmp6"],
                 stdout=open(self.rtr_lan_tcpdump_file, "w"), stderr=subprocess.STDOUT)
+            self.rtr_lan2_tcpdump_file = os.path.join(self.tmp, "rtr-lan2.tcpdump")
+            self.rtr_lan2_tcpdump = subprocess.Popen(
+                ["ip", "netns", "exec", "rtr", "tcpdump", "-n", "-vv", "-l",
+                 "-i", "lan2-rtr", "icmp6"],
+                stdout=open(self.rtr_lan2_tcpdump_file, "w"), stderr=subprocess.STDOUT)
         else:
             print("(tcpdump not available; no capture)", flush=True)
 
@@ -220,7 +239,8 @@ Foreground = true
 [IPv6Relay]
 Enabled = true
 UpstreamIface = wan-rtr
-DownstreamIface = lan-rtr
+DownstreamIface = lan-rtr, lan2-rtr
+ExtraPrefix = fd12:3456:789a::/64
 MaxRtrAdvIntervalSec = 8
 AddressTtlSec = 90
 """)
@@ -252,7 +272,7 @@ AddressTtlSec = 90
 
     def teardown(self):
         procs = (self.daemon, self.radvd, self.mock, self.tcpdump, self.lan_tcpdump,
-                 self.rtr_wan_tcpdump, self.rtr_lan_tcpdump)
+                 self.rtr_wan_tcpdump, self.rtr_lan_tcpdump, self.rtr_lan2_tcpdump)
         for proc in procs:
             if proc and proc.poll() is None:
                 proc.terminate()
@@ -262,7 +282,7 @@ AddressTtlSec = 90
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-        for name in ("up", "rtr", "host"):
+        for name in ("up", "rtr", "host", "host2"):
             run(["ip", "netns", "del", name], check=False)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -286,7 +306,7 @@ def dump_debug(rig):
     """Dump process logs and netns state to stderr for CI diagnosis."""
     try:
         for name, proc in (("radvd", rig.radvd), ("mock", rig.mock),
-                            ("daemon", rig.daemon)):
+                           ("daemon", rig.daemon)):
             if proc is None:
                 continue
             print(f"---- {name} (alive={proc.poll() is None}) ----", file=sys.stderr)
@@ -296,7 +316,7 @@ def dump_debug(rig):
             print("---- daemon log (accumulated) ----", file=sys.stderr)
             sys.stderr.buffer.write(rig.daemon_log())
             sys.stderr.flush()
-        for nsname in ("up", "rtr", "host"):
+        for nsname in ("up", "rtr", "host", "host2"):
             for cmd in (["ip", "-6", "addr"], ["ip", "-6", "route"],
                         ["ip", "-6", "neigh"], ["ip", "-4", "addr"],
                         ["ip", "-4", "route"]):
@@ -313,7 +333,8 @@ def dump_debug(rig):
             sys.stderr.flush()
         for fname, label in ((rig.lan_tcpdump_file, "host:lan-host icmp6"),
                             (rig.rtr_wan_tcpdump_file, "rtr:wan-rtr icmp6"),
-                            (rig.rtr_lan_tcpdump_file, "rtr:lan-rtr icmp6")):
+                            (rig.rtr_lan_tcpdump_file, "rtr:lan-rtr icmp6"),
+                            (rig.rtr_lan2_tcpdump_file, "rtr:lan2-rtr icmp6")):
             if fname and os.path.exists(fname):
                 print(f"---- tcpdump ({label}) ----", file=sys.stderr)
                 with open(fname) as fp:
@@ -332,6 +353,41 @@ def host_global_addr():
     return None
 
 
+def host2_global_addr():
+    out = ns("host2", "ip", "-6", "addr", "show", "dev", "lan2-host", check=False)
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("inet6 " + NET_PREFIX) and "scope global" in line:
+            return line.split()[1].split("/")[0]
+    return None
+
+
+def ns_global_ula(nsname, dev):
+    """The SLAACed ULA address of @p nsname on @p dev, or None."""
+    out = ns(nsname, "ip", "-6", "addr", "show", "dev", dev, check=False)
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("inet6 " + ULA_NET_PREFIX) and "scope global" in line:
+            return line.split()[1].split("/")[0]
+    return None
+
+
+def tcpdump_saw_slla(path, mac):
+    """True when the capture at @p path shows an RA whose SLLA option
+    carries @p mac (tcpdump -vv prints the RA header followed by
+    indented option lines, including 'source link-address')."""
+    if not path or not os.path.exists(path):
+        return False
+    with open(path) as fp:
+        lines = fp.readlines()
+    for i, line in enumerate(lines):
+        if "router advertisement" not in line:
+            continue
+        if mac in "".join(lines[i:i + 10]):
+            return True
+    return False
+
+
 def main(daemon_path):
     if not os.path.exists(daemon_path):
         print(f"daemon not found: {daemon_path}", file=sys.stderr)
@@ -348,37 +404,89 @@ def main(daemon_path):
         rig.setup()
         print("[ipv6-e2e] topology up, daemon authenticated", flush=True)
 
-        # 2. host SLAAC from the re-originated RA + default route via router.
+        # 2. both hosts SLAAC from the re-originated RAs + default routes.
         addr = wait_until(host_global_addr, timeout=30, desc="host SLAAC address")
         print(f"[ipv6-e2e] host address: {addr}", flush=True)
-        wait_until(lambda: "default via" in ns(
-            "host", "ip", "-6", "route", "show", "default", check=False),
-            timeout=10, desc="host default route")
+        addr2 = wait_until(host2_global_addr, timeout=30, desc="host2 SLAAC address")
+        print(f"[ipv6-e2e] host2 address: {addr2}", flush=True)
+        for nsname in ("host", "host2"):
+            wait_until(lambda: "default via" in ns(
+                nsname, "ip", "-6", "route", "show", "default", check=False),
+                timeout=10, desc=f"{nsname} default route")
 
-        # 3. /128 host route installed via the LAN: a route lookup for the
-        # host address must resolve through lan-rtr, not the WAN /64.
+        # 3. both hosts SLAAC from the extra ULA prefix (A bit kept).
+        ula1 = wait_until(lambda: ns_global_ula("host", "lan-host"),
+                          timeout=30, desc="host ULA address")
+        ula2 = wait_until(lambda: ns_global_ula("host2", "lan2-host"),
+                          timeout=30, desc="host2 ULA address")
+        print(f"[ipv6-e2e] ULAs: host {ula1}, host2 {ula2}", flush=True)
+
+        # 4. per-LAN SLLA: the RAs on each LAN carry that LAN's own MAC.
+        if shutil.which("tcpdump"):
+            mac1 = ns("rtr", "ip", "link", "show", "lan-rtr").split("ether ")[1].split()[0]
+            mac2 = ns("rtr", "ip", "link", "show", "lan2-rtr").split("ether ")[1].split()[0]
+            assert mac1 != mac2, f"veth LAN MACs collide: {mac1}"
+            wait_until(lambda: tcpdump_saw_slla(rig.rtr_lan_tcpdump_file, mac1),
+                       timeout=15, desc="RA with lan-rtr SLLA")
+            wait_until(lambda: tcpdump_saw_slla(rig.rtr_lan2_tcpdump_file, mac2),
+                       timeout=15, desc="RA with lan2-rtr SLLA")
+            assert not tcpdump_saw_slla(rig.rtr_lan2_tcpdump_file, mac1), \
+                "RA on lan2 carries lan-rtr's MAC (SLLA not per-LAN)"
+            assert not tcpdump_saw_slla(rig.rtr_lan_tcpdump_file, mac2), \
+                "RA on lan1 carries lan2-rtr's MAC (SLLA not per-LAN)"
+            print(f"[ipv6-e2e] per-LAN SLLA verified ({mac1} / {mac2})", flush=True)
+
+        # 5. /128 host routes installed via the right LANs.
         wait_until(lambda: "lan-rtr" in ns(
             "rtr", "ip", "-6", "route", "show", addr, check=False),
-            timeout=10, desc="/128 host route")
+            timeout=10, desc="/128 route for host")
+        wait_until(lambda: "lan2-rtr" in ns(
+            "rtr", "ip", "-6", "route", "show", addr2, check=False),
+            timeout=10, desc="/128 route for host2 via lan2-rtr")
+        wait_until(lambda: "lan-rtr" in ns(
+            "rtr", "ip", "-6", "route", "show", ula1, check=False),
+            timeout=10, desc="/128 route for host ULA")
+        wait_until(lambda: "lan2-rtr" in ns(
+            "rtr", "ip", "-6", "route", "show", ula2, check=False),
+            timeout=10, desc="/128 route for host2 ULA via lan2-rtr")
 
-        # 4. upstream -> host resolves via the NTF_PROXY entry.
+        # 6. upstream -> both hosts resolve via the NTF_PROXY entries.
         ns("up", "ping", "-6", "-c", "2", "-W", "3", addr)
+        ns("up", "ping", "-6", "-c", "2", "-W", "3", addr2)
         neigh = ns("up", "ip", "-6", "neigh", "show", "dev", "wan-up", check=False)
         rtr_mac = ns("rtr", "ip", "link", "show", "wan-rtr").split("ether ")[1].split()[0]
         assert rtr_mac in neigh, f"upstream neighbor entry lacks router MAC {rtr_mac}: {neigh}"
         print(f"[ipv6-e2e] upstream NS proxied to router MAC {rtr_mac}", flush=True)
 
-        # 5. host -> upstream (kernel forwarding both ways).
-        ns("host", "ping", "-6", "-c", "2", "-W", "3", f"{PREFIX}1")
+        # 7. cross-segment ULA ping, both ways (per-LAN /128 routes).
+        ns("host", "ping", "-6", "-c", "2", "-W", "3", ula2)
+        ns("host2", "ping", "-6", "-c", "2", "-W", "3", ula1)
+        print("[ipv6-e2e] cross-segment ULA pings OK", flush=True)
 
-        # 6. withdraw: SIGTERM sends the lifetime-0 RA, host drops the default.
+        # 8. host -> upstream (kernel forwarding both ways).
+        ns("host", "ping", "-6", "-c", "2", "-W", "3", f"{PREFIX}1")
+        ns("host2", "ping", "-6", "-c", "2", "-W", "3", f"{PREFIX}1")
+
+        # 9. withdraw: SIGTERM sends lifetime-0 RAs on both LANs; both
+        # hosts drop the default route and the ULA addresses deprecate.
         rig.daemon.send_signal(signal.SIGTERM)
         rig.daemon.wait(timeout=10)
-        wait_until(lambda: "default via" not in ns(
-            "host", "ip", "-6", "route", "show", "default", check=False),
-            timeout=15, desc="host default route withdrawn")
+        for nsname in ("host", "host2"):
+            wait_until(lambda: "default via" not in ns(
+                nsname, "ip", "-6", "route", "show", "default", check=False),
+                timeout=15, desc=f"{nsname} default route withdrawn")
 
-        print("[ipv6-e2e] PASS: RA relay, NDP proxy, both-way pings, withdraw",
+        def ula_deprecated(nsname, dev):
+            out = ns(nsname, "ip", "-6", "addr", "show", "dev", dev, check=False)
+            return (ULA_NET_PREFIX not in out) or ("deprecated" in out)
+
+        wait_until(lambda: ula_deprecated("host", "lan-host"),
+                   timeout=15, desc="host ULA deprecated/withdrawn")
+        wait_until(lambda: ula_deprecated("host2", "lan2-host"),
+                   timeout=15, desc="host2 ULA deprecated/withdrawn")
+
+        print("[ipv6-e2e] PASS: dual-LAN RA relay + ULA extras, per-LAN SLLA, "
+              "NTF_PROXY, cross-segment ULA, withdraw",
               flush=True)
         return 0
     except Exception as exc:  # noqa: BLE001 - dump context, then re-raise
