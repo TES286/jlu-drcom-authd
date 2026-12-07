@@ -12,6 +12,7 @@
 
 #include "protocol.h" /* for DRCOM_USERNAME_MAX / PASSWORD_MAX / HOSTNAME_MAX */
 
+#include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -22,6 +23,10 @@ extern "C" {
 
 #define DRCOM_HOST_MAX 64
 #define DRCOM_IFACE_MAX 16
+/** Max downstream (LAN) interfaces managed by one IPv6Relay engine. */
+#define DRCOM_IPV6_MAX_DOWNSTREAM 8
+/** Max ExtraPrefix entries advertised in addition to relayed PIOs. */
+#define DRCOM_IPV6_MAX_EXTRA_PREFIXES 8
 
 typedef enum {
 	DRCOM_LOG_LEVEL_EMERG = 0,
@@ -64,8 +69,19 @@ typedef struct {
 	int ipv6_relay_enabled; /* default 0 */
 	/** Upstream (WAN) interface; empty = Network.Interface. */
 	char ipv6_upstream_iface[DRCOM_IFACE_MAX];
-	/** Downstream (LAN) interface; required when enabled. */
-	char ipv6_downstream_iface[DRCOM_IFACE_MAX];
+	/** Downstream (LAN) interfaces, 1..DRCOM_IPV6_MAX_DOWNSTREAM;
+	 *  comma-separated list in DownstreamIface.  Required when enabled. */
+	char ipv6_downstream_ifaces[DRCOM_IPV6_MAX_DOWNSTREAM][DRCOM_IFACE_MAX];
+	unsigned n_ipv6_downstream_ifaces;
+	/** Extra prefixes (ExtraPrefix, repeatable) advertised in addition
+	 *  to relayed upstream PIOs; address + prefix length per entry. */
+	struct in6_addr extra_prefixes[DRCOM_IPV6_MAX_EXTRA_PREFIXES];
+	uint8_t extra_prefix_lens[DRCOM_IPV6_MAX_EXTRA_PREFIXES];
+	unsigned n_extra_prefixes;
+	/** Valid lifetime advertised for extra prefixes, 60..604800. */
+	unsigned extra_prefix_valid_sec; /* default 86400 */
+	/** Preferred lifetime advertised for extra prefixes, 60..valid. */
+	unsigned extra_prefix_preferred_sec; /* default 14400 */
 	/** MaxRtrAdvInterval for our downstream RAs, 4..1800 (RFC 4861 6.2.1). */
 	unsigned ra_max_interval_sec; /* default 600 */
 	/** Router lifetime advertised downstream; 0 = copy the upstream value
@@ -124,6 +140,9 @@ int drcom_appconf_resolve_password(drcom_appconf_t *c, char *errbuf, size_t errb
  *     must exist.
  *   - Hostname, if set, must be non-empty and fit the protocol field.
  *   - KeepAliveSec, RecvTimeoutMs, RestartBackoffSec must be > 0.
+ *   - IPv6Relay (when enabled): every DownstreamIface entry must exist
+ *     and have a MAC, and none may equal the upstream interface.
+ *   - ExtraPrefix lifetime constraints: preferred <= valid.
  *
  * @return 0 on success, negative errno-style code on failure (errbuf
  *         filled with a human-readable message).

@@ -5,6 +5,7 @@
  */
 #include "appconf.h"
 
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -278,8 +279,11 @@ static void test_ipv6_relay_defaults(void)
 	CHECK(c.address_ttl_sec == 3600, "AddressTtlSec default 3600");
 	CHECK(c.max_addresses == 4096, "MaxAddresses default 4096");
 	CHECK(c.relay_mtu == 1, "RelayMtu default true");
-	CHECK(c.ipv6_upstream_iface[0] == 0 && c.ipv6_downstream_iface[0] == 0,
+	CHECK(c.ipv6_upstream_iface[0] == 0 && c.n_ipv6_downstream_ifaces == 0,
 		  "relay interfaces default empty");
+	CHECK(c.n_extra_prefixes == 0, "no extra prefixes by default");
+	CHECK(c.extra_prefix_valid_sec == 86400, "ExtraPrefixValidSec default 86400");
+	CHECK(c.extra_prefix_preferred_sec == 14400, "ExtraPrefixPreferredSec default 14400");
 }
 
 static void test_ipv6_relay_parse(void)
@@ -305,9 +309,11 @@ static void test_ipv6_relay_parse(void)
 	CHECK(strcmp(c.ipv6_upstream_iface, "eth0") == 0,
 		  "upstream wrong: %s",
 		  c.ipv6_upstream_iface);
-	CHECK(strcmp(c.ipv6_downstream_iface, "br0") == 0,
-		  "downstream wrong: %s",
-		  c.ipv6_downstream_iface);
+	CHECK(c.n_ipv6_downstream_ifaces == 1 &&
+			  strcmp(c.ipv6_downstream_ifaces[0], "br0") == 0,
+		  "downstream wrong: %u/%s",
+		  c.n_ipv6_downstream_ifaces,
+		  c.ipv6_downstream_ifaces[0]);
 	CHECK(c.ra_max_interval_sec == 300, "max interval wrong");
 	CHECK(c.router_lifetime_sec == 900, "router lifetime wrong");
 	CHECK(c.address_ttl_sec == 7200, "address ttl wrong");
@@ -333,6 +339,15 @@ static void test_ipv6_relay_invalid_values(void)
 		{"MaxAddresses", "8", ">= 16"},
 		{"Enabled", "maybe", "invalid Enabled"},
 		{"RelayMtu", "perhaps", "invalid RelayMtu"},
+		{"ExtraPrefixValidSec", "30", "60..604800"},
+		{"ExtraPrefixPreferredSec", "30", "60..604800"},
+		{"ExtraPrefix", "2001:db8::/64/64", "1..128"},
+		{"ExtraPrefix", "2001:db8::", "addr/plen"},
+		{"ExtraPrefix", "not-an-address/64", "not an IPv6 address"},
+		{"ExtraPrefix", "fe80::/64", "unicast"},
+		{"ExtraPrefix", "ff02::1:ff00:1/128", "unicast"},
+		{"ExtraPrefix", "::1/128", "unicast"},
+		{"ExtraPrefix", "::/64", "unicast"},
 	};
 	for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
 		drcom_appconf_defaults(&c);
@@ -370,7 +385,8 @@ static void test_ipv6_relay_validate(void)
 
 	/* Same effective interface both sides is rejected. */
 	c.ipv6_relay_enabled = 1;
-	strncat(c.ipv6_downstream_iface, "lo", sizeof(c.ipv6_downstream_iface) - 1);
+	strncat(c.ipv6_downstream_ifaces[0], "lo", DRCOM_IFACE_MAX - 1);
+	c.n_ipv6_downstream_ifaces = 1;
 	strncat(c.interface, "lo", sizeof(c.interface) - 1);
 	r = drcom_appconf_validate(&c, err, sizeof(err));
 	CHECK(r < 0, "upstream == downstream should fail");
@@ -382,7 +398,8 @@ static void test_ipv6_relay_validate(void)
 	strncat(c.password, "pass", sizeof(c.password) - 1);
 	c.mac[0] = 0xaa;
 	c.ipv6_relay_enabled = 1;
-	strncat(c.ipv6_downstream_iface, "lo", sizeof(c.ipv6_downstream_iface) - 1);
+	strncat(c.ipv6_downstream_ifaces[0], "lo", DRCOM_IFACE_MAX - 1);
+	c.n_ipv6_downstream_ifaces = 1;
 	c.router_lifetime_sec = 100;
 	c.ra_max_interval_sec = 300;
 	r = drcom_appconf_validate(&c, err, sizeof(err));
@@ -390,6 +407,172 @@ static void test_ipv6_relay_validate(void)
 	CHECK(strstr(err, "RouterLifetimeSec") != NULL,
 		  "error mentions RouterLifetimeSec: %s",
 		  err);
+}
+
+static void test_ipv6_relay_multi_downstream_parse(void)
+{
+	const char *path = "/tmp/drcom_test_multi.conf";
+	write_tmp(path,
+			  "[IPv6Relay]\n"
+			  "Enabled = true\n"
+			  "DownstreamIface = br0, lan1,lan2 , lan3\n");
+
+	drcom_appconf_t c;
+	drcom_appconf_defaults(&c);
+	char err[256] = "";
+	int r = drcom_appconf_load(&c, path, err, sizeof(err));
+	CHECK(r == 0, "load failed: %s", err);
+	CHECK(c.n_ipv6_downstream_ifaces == 4,
+		  "want 4 entries, got %u",
+		  c.n_ipv6_downstream_ifaces);
+	CHECK(strcmp(c.ipv6_downstream_ifaces[0], "br0") == 0,
+		  "entry 0 wrong: %s",
+		  c.ipv6_downstream_ifaces[0]);
+	CHECK(strcmp(c.ipv6_downstream_ifaces[1], "lan1") == 0,
+		  "entry 1 wrong: %s",
+		  c.ipv6_downstream_ifaces[1]);
+	CHECK(strcmp(c.ipv6_downstream_ifaces[2], "lan2") == 0,
+		  "entry 2 wrong: %s",
+		  c.ipv6_downstream_ifaces[2]);
+	CHECK(strcmp(c.ipv6_downstream_ifaces[3], "lan3") == 0,
+		  "entry 3 wrong: %s",
+		  c.ipv6_downstream_ifaces[3]);
+	unlink(path);
+
+	/* Duplicates and empty entries are rejected. */
+	drcom_appconf_t d;
+	drcom_appconf_defaults(&d);
+	r = drcom_appconf_set(
+		&d, "IPv6Relay", "DownstreamIface", "br0, br0", err, sizeof(err));
+	CHECK(r < 0, "duplicate entries should be rejected");
+	CHECK(strstr(err, "duplicate") != NULL, "error mentions duplicate: %s", err);
+	drcom_appconf_defaults(&d);
+	r = drcom_appconf_set(&d, "IPv6Relay", "DownstreamIface", ",", err, sizeof(err));
+	CHECK(r < 0, "empty list should be rejected");
+	CHECK(strstr(err, "at least one") != NULL, "error mentions at least one: %s", err);
+
+	/* More than DRCOM_IPV6_MAX_DOWNSTREAM entries are rejected. */
+	drcom_appconf_defaults(&d);
+	r = drcom_appconf_set(&d,
+						  "IPv6Relay",
+						  "DownstreamIface",
+						  "a1, a2, a3, a4, a5, a6, a7, a8, a9",
+						  err,
+						  sizeof(err));
+	CHECK(r < 0, "9 entries should be rejected");
+	CHECK(strstr(err, "too many") != NULL, "error mentions too many: %s", err);
+
+	/* Entry names must fit IFNAMSIZ. */
+	drcom_appconf_defaults(&d);
+	r = drcom_appconf_set(
+		&d, "IPv6Relay", "DownstreamIface", "waytoolonginterfacename0", err, sizeof(err));
+	CHECK(r < 0, "overlong interface name should be rejected");
+}
+
+static void test_ipv6_relay_extra_prefix_parse(void)
+{
+	drcom_appconf_t c;
+	char err[256];
+
+	/* Repeatable ExtraPrefix lines append in order. */
+	drcom_appconf_defaults(&c);
+	int r = drcom_appconf_set(
+		&c, "IPv6Relay", "ExtraPrefix", "2001:db8:aa::/64", err, sizeof(err));
+	CHECK(r == 0, "first ExtraPrefix rejected: %s", err);
+	r = drcom_appconf_set(
+		&c, "IPv6Relay", "ExtraPrefix", "fd12:3456:789a::/64", err, sizeof(err));
+	CHECK(r == 0, "second ExtraPrefix rejected: %s", err);
+	CHECK(c.n_extra_prefixes == 2, "want 2 extras, got %u", c.n_extra_prefixes);
+
+	struct in6_addr want;
+	inet_pton(AF_INET6, "2001:db8:aa::", &want);
+	CHECK(memcmp(&c.extra_prefixes[0], &want, sizeof(want)) == 0,
+		  "extra 0 address wrong");
+	CHECK(c.extra_prefix_lens[0] == 64,
+		  "extra 0 plen wrong: %u",
+		  (unsigned)c.extra_prefix_lens[0]);
+	inet_pton(AF_INET6, "fd12:3456:789a::", &want);
+	CHECK(memcmp(&c.extra_prefixes[1], &want, sizeof(want)) == 0,
+		  "extra 1 address wrong");
+	CHECK(c.extra_prefix_lens[1] == 64,
+		  "extra 1 plen wrong: %u",
+		  (unsigned)c.extra_prefix_lens[1]);
+
+	/* Duplicate and overlapping entries are rejected. */
+	r = drcom_appconf_set(
+		&c, "IPv6Relay", "ExtraPrefix", "2001:db8:aa::/64", err, sizeof(err));
+	CHECK(r < 0, "duplicate ExtraPrefix should be rejected");
+	CHECK(strstr(err, "overlaps") != NULL, "error mentions overlaps: %s", err);
+	r = drcom_appconf_set(
+		&c, "IPv6Relay", "ExtraPrefix", "2001:db8:aa::/48", err, sizeof(err));
+	CHECK(r < 0, "overlapping ExtraPrefix should be rejected");
+
+	/* A second distinct ULA /64 coexists. */
+	r = drcom_appconf_set(
+		&c, "IPv6Relay", "ExtraPrefix", "fd12:3456:789b::/64", err, sizeof(err));
+	CHECK(r == 0, "distinct ULA /64 should not overlap: %s", err);
+
+	/* The 9th entry is rejected (max 8). */
+	drcom_appconf_defaults(&c);
+	char v[64];
+	unsigned i;
+	for (i = 0; i < 8; i++) {
+		snprintf(v, sizeof(v), "2001:db8:%x::/64", (unsigned)(0x100 + i));
+		r = drcom_appconf_set(&c, "IPv6Relay", "ExtraPrefix", v, err, sizeof(err));
+		CHECK(r == 0, "ExtraPrefix %u rejected: %s", i, err);
+	}
+	snprintf(v, sizeof(v), "2001:db8:%x::/64", (unsigned)(0x100 + i));
+	r = drcom_appconf_set(&c, "IPv6Relay", "ExtraPrefix", v, err, sizeof(err));
+	CHECK(r < 0, "9th ExtraPrefix should be rejected");
+	CHECK(strstr(err, "too many") != NULL, "error mentions too many: %s", err);
+}
+
+static void test_ipv6_relay_extra_prefix_validate(void)
+{
+	drcom_appconf_t c;
+	char err[256];
+
+	/* preferred > valid is a cross-key error. */
+	drcom_appconf_defaults(&c);
+	strncat(c.username, "user", sizeof(c.username) - 1);
+	strncat(c.password, "pass", sizeof(c.password) - 1);
+	c.mac[0] = 0xaa;
+	c.n_extra_prefixes = 1;
+	c.extra_prefix_valid_sec = 3600;
+	c.extra_prefix_preferred_sec = 7200;
+	int r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "preferred > valid should fail");
+	CHECK(strstr(err, "ExtraPrefixPreferredSec") != NULL,
+		  "error mentions ExtraPrefixPreferredSec: %s",
+		  err);
+
+	/* Equal lifetimes are fine. */
+	c.extra_prefix_preferred_sec = 3600;
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r == 0, "preferred == valid should pass: %s", err);
+
+	/* Multi-entry downstream validation: one missing interface fails. */
+	drcom_appconf_defaults(&c);
+	strncat(c.username, "user", sizeof(c.username) - 1);
+	strncat(c.password, "pass", sizeof(c.password) - 1);
+	c.mac[0] = 0xaa;
+	c.ipv6_relay_enabled = 1;
+	strncat(c.ipv6_downstream_ifaces[0], "lo", DRCOM_IFACE_MAX - 1);
+	strncat(c.ipv6_downstream_ifaces[1], "no_such_lan", DRCOM_IFACE_MAX - 1);
+	c.n_ipv6_downstream_ifaces = 2;
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "one missing downstream interface should fail");
+	CHECK(strstr(err, "no_such_lan") != NULL,
+		  "error mentions the missing interface: %s",
+		  err);
+
+	/* Upstream may not appear anywhere in the downstream list. */
+	c.ipv6_downstream_ifaces[1][0] = 0;
+	strncat(c.ipv6_downstream_ifaces[1], "lo", DRCOM_IFACE_MAX - 1);
+	strncat(c.ipv6_upstream_iface, "lo", sizeof(c.ipv6_upstream_iface) - 1);
+	r = drcom_appconf_validate(&c, err, sizeof(err));
+	CHECK(r < 0, "upstream in downstream list should fail");
+	CHECK(strstr(err, "differ") != NULL, "error mentions differ: %s", err);
 }
 
 int main(void)
@@ -411,6 +594,9 @@ int main(void)
 	test_ipv6_relay_parse();
 	test_ipv6_relay_invalid_values();
 	test_ipv6_relay_validate();
+	test_ipv6_relay_multi_downstream_parse();
+	test_ipv6_relay_extra_prefix_parse();
+	test_ipv6_relay_extra_prefix_validate();
 
 	if (failures == 0) {
 		printf("test_appconf: PASS\n");

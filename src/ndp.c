@@ -1221,7 +1221,14 @@ drcom_ndp_t *drcom_ndp_new(const drcom_appconf_t *conf, sd_event *event)
 	} else {
 		snprintf(n->up_name, sizeof(n->up_name), "%s", up);
 	}
-	snprintf(n->down_name, sizeof(n->down_name), "%s", conf->ipv6_downstream_iface);
+	/* Temporary until the engine manages the full list: relay on the
+	 *  first configured downstream interface. */
+	snprintf(n->down_name, sizeof(n->down_name), "%s", conf->ipv6_downstream_ifaces[0]);
+	if (conf->n_ipv6_downstream_ifaces > 1)
+		drcom_log_warn("ipv6 relay: %u downstream interfaces configured; "
+					   "only '%s' is used for now",
+					   conf->n_ipv6_downstream_ifaces,
+					   n->down_name);
 
 	unsigned up_idx = if_nametoindex(n->up_name);
 	unsigned down_idx = if_nametoindex(n->down_name);
