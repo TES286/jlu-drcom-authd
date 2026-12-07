@@ -425,9 +425,10 @@ def main(daemon_path):
         print(f"[dhcp4-e2e] release freed + remembered {ip2}", flush=True)
 
         # 5c. The same device moving segments keeps its address: host2's
-        #     client claims host1's identity (its client-id bytes equal
-        #     host1's MAC, which is how host1 is identified).
-        h1 = rig.host1_mac()
+        #     client claims host1's identity (udhcpc identifies itself by
+        #     an 'ether' client-id = 01 + its MAC, so replay exactly
+        #     those bytes from the other segment).
+        h1 = "01" + rig.host1_mac()
         out = rig.client("host2", "lan2-host", "discover", h1)
         moved = out.split()[1].split("=")[1]
         assert moved == ip1, f"moved device lost its address: {moved} != {ip1}"
