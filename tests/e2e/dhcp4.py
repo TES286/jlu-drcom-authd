@@ -416,7 +416,12 @@ def main(daemon_path):
         assert out == "NAK", f"out-of-pool REQUEST not NAKed: {out}"
         print("[dhcp4-e2e] out-of-pool REQUEST NAKed", flush=True)
 
-        # 7. Unicast RENEWING REQUEST extends the lease.
+        # 7. Unicast RENEWING REQUEST extends the lease.  (RELEASEd
+        #    leases are only remembered — the client must REQUEST again
+        #    before it may renew.)
+        out = rig.client("host2", "lan2-host", "request", "01" + id2, ip2,
+                         "10.42.0.2")
+        assert out.startswith("ACK"), f"re-REQUEST after release failed: {out}"
         out = rig.client("host2", "lan2-host", "renew", "01" + id2, ip2,
                          "10.42.0.2")
         assert out.startswith("ACK"), f"unicast renewal failed: {out}"
