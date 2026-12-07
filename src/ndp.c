@@ -4,19 +4,23 @@
  * @brief Same-/64 IPv6 relay engine: RA relay + NDP proxy.
  *
  * Data plane stays in the kernel (forwarding + /64 connected route on the
- * WAN + per-host /128 routes via the LAN); this engine only handles the
- * control plane: RA re-origination, downstream address learning and the
+ * WAN + per-host /128 routes via the LAN the host lives on); this engine
+ * only handles the control plane: RA re-origination on every configured
+ * downstream interface, per-(address, LAN) address learning and the
  * upstream neighbor-repair state (NTF_PROXY entries plus userspace
  * answers for unicast NUD probes, which the kernel never sees).
  *
  * Sockets:
  *   up_icmp_fd   raw IPPROTO_ICMPV6, filter {RA, NA}, joined ff02::1;
- *   down_icmp_fd raw IPPROTO_ICMPV6, filter {RS, RA, NA}, joined ff02::1/2;
  *   up_tap_fd    AF_PACKET (cooked), BPF = ICMPv6 NS, IFF_ALLMULTI;
- *   down_tap_fd  AF_PACKET (cooked), BPF = ICMPv6 NS, IFF_ALLMULTI.
+ *   per LAN i:
+ *     lans[i].icmp_fd  raw IPPROTO_ICMPV6, filter {RS, RA, NA},
+ *                      joined ff02::1/2;
+ *     lans[i].tap_fd   AF_PACKET (cooked), BPF = ICMPv6 NS, IFF_ALLMULTI.
  *
- * Timers: a 1 s tick (RA periodicity, expiry, GC, probe retransmits) and
- * a one-shot jitter timer for RFC 4861 6.2.6 random RA delays.
+ * Timers: a 1 s tick (RA periodicity, expiry, GC, probe retransmits)
+ * and one one-shot jitter timer per LAN for RFC 4861 6.2.6 random RA
+ * delays.
  */
 #define _GNU_SOURCE 1
 #include "crypto.h" /* drcom_random() for jitter */
@@ -34,6 +38,7 @@
 #include <linux/rtnetlink.h> /* RTMGRP_* */
 #include <net/if.h>
 #include <netinet/icmp6.h> /* struct icmp6_filter, ICMP6_FILTER */
+#include <stddef.h>		   /* offsetof */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,16 +70,17 @@ enum ndp_slot_state {
 	SLOT_TOMBSTONE,
 };
 
-/** One learned downstream address. */
+/** One learned downstream address, on the LAN it was learned on. */
 struct ndp_addr_entry {
 	uint8_t state;	/* enum ndp_slot_state */
 	bool installed; /* proxy + route present in the kernel */
 	struct in6_addr addr;
+	int lan_idx;				  /* index into drcom_ndp.lans */
 	uint64_t last_seen_ms;		  /* SLOT_USED only */
 	uint64_t refresh_deadline_ms; /* probe deadline while refreshing, 0 = none */
 };
 
-/** Probe: NS toward the LAN for a possibly-downstream address. */
+/** Probe: NS toward the LAN(s) for a possibly-downstream address. */
 struct ndp_probe {
 	bool active;
 	uint8_t tries;
@@ -89,36 +95,55 @@ struct ndp_pending {
 	struct in6_addr requester;
 };
 
+/** Per-downstream-interface state (one LAN managed by the engine). */
+struct ndp_lan {
+	unsigned idx; /* index into drcom_ndp.lans, for callbacks */
+	char name[IFNAMSIZ];
+	int ifidx;
+	uint8_t mac[6];
+	struct in6_addr ll; /* our link-local on this LAN */
+	bool have_ll;
+	bool link;
+
+	/* Sockets + event sources. */
+	int icmp_fd;
+	int tap_fd;
+	sd_event_source *icmp_src;
+	sd_event_source *tap_src;
+
+	bool router_seen;		   /* loop guard: RA from another router here */
+	uint64_t last_mcast_ra_ms; /* RFC 4861 MinDelayBetweenRAs budget */
+	uint64_t next_periodic_ra_ms;
+
+	/* One-shot jittered RA state (RFC 4861 6.2.6). */
+	sd_event_source *jitter_src;
+	bool jitter_mcast;
+	struct in6_addr jitter_dst;
+};
+
 struct drcom_ndp {
 	drcom_appconf_t conf;
 	sd_event *event;
 
-	/* Interfaces. */
+	/* Upstream (WAN) interface. */
 	char up_name[IFNAMSIZ];
-	char down_name[IFNAMSIZ];
 	int up_idx;
-	int down_idx;
 	uint8_t up_mac[6];
-	uint8_t down_mac[6];
 	struct in6_addr up_ll;
-	struct in6_addr down_ll;
 	bool have_up_ll;
-	bool have_down_ll;
 	bool up_link;
-	bool down_link;
 
 	/* Sockets + event sources. */
 	int up_icmp_fd;
-	int down_icmp_fd;
 	int up_tap_fd;
-	int down_tap_fd;
 	sd_event_source *up_icmp_src;
-	sd_event_source *down_icmp_src;
 	sd_event_source *up_tap_src;
-	sd_event_source *down_tap_src;
 	drcom_netlink_t *nlm;
 	sd_event_source *tick_src;
-	sd_event_source *jitter_src;
+
+	/* Downstream (LAN) interfaces, 1..n_lans. */
+	struct ndp_lan lans[DRCOM_IPV6_MAX_DOWNSTREAM];
+	unsigned n_lans;
 
 	bool started;
 	bool enabled;
@@ -129,15 +154,8 @@ struct drcom_ndp {
 	uint64_t last_ra_ms;
 	uint16_t upstream_lifetime; /* raw value of the last RA */
 	drcom_icmp6_ra_info_t ra;
-	bool proxy_loop_seen;		 /* P-bit RA seen upstream (RFC 4389 loop) */
-	bool downstream_router_seen; /* RA seen on the LAN */
-	uint64_t last_mcast_ra_ms;
-	uint64_t next_periodic_ra_ms;
+	bool proxy_loop_seen; /* P-bit RA seen upstream (RFC 4389 loop) */
 	uint64_t last_rs_ms;
-
-	/* One-shot jittered RA: dest + mcast flag. */
-	bool jitter_mcast;
-	struct in6_addr jitter_dst;
 
 	/* Learned addresses (open-addressing hash table). */
 	struct ndp_addr_entry *addrs;
@@ -151,6 +169,40 @@ struct drcom_ndp {
 };
 
 /* ---- small helpers ---- */
+
+/** Engine owning @p l (lans is an embedded array, not a pointer). */
+static drcom_ndp_t *lan_owner(struct ndp_lan *l)
+{
+	return (drcom_ndp_t *)((char *)l - offsetof(drcom_ndp_t, lans) -
+						   (size_t)l->idx * sizeof(struct ndp_lan));
+}
+
+static struct ndp_lan *lan_by_ifindex(drcom_ndp_t *n, int ifindex)
+{
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		if (n->lans[i].ifidx == ifindex)
+			return &n->lans[i];
+	}
+	return NULL;
+}
+
+static struct ndp_lan *lan_by_icmp_fd(drcom_ndp_t *n, int fd)
+{
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		if (n->lans[i].icmp_fd == fd)
+			return &n->lans[i];
+	}
+	return NULL;
+}
+
+static struct ndp_lan *lan_by_tap_fd(drcom_ndp_t *n, int fd)
+{
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		if (n->lans[i].tap_fd == fd)
+			return &n->lans[i];
+	}
+	return NULL;
+}
 
 static uint64_t now_ms(void)
 {
@@ -206,7 +258,7 @@ static uint64_t addr_hash(const struct in6_addr *a)
 	return h * UINT64_C(0x9E3779B97F4A7C15);
 }
 
-static struct ndp_addr_entry *addr_find_slot(drcom_ndp_t *n, const struct in6_addr *a)
+static struct ndp_addr_entry *addr_find_by_addr(drcom_ndp_t *n, const struct in6_addr *a)
 {
 	size_t mask = n->addr_cap - 1;
 	size_t i = (size_t)(addr_hash(a) & (uint64_t)mask);
@@ -222,13 +274,33 @@ static struct ndp_addr_entry *addr_find_slot(drcom_ndp_t *n, const struct in6_ad
 	return NULL;
 }
 
+/** Find the exact (addr, LAN) entry, if any. */
+static struct ndp_addr_entry *
+addr_find_slot(drcom_ndp_t *n, const struct in6_addr *a, int lan_idx)
+{
+	size_t mask = n->addr_cap - 1;
+	size_t i = (size_t)(addr_hash(a) & (uint64_t)mask);
+	for (size_t k = 0; k < n->addr_cap; k++) {
+		struct ndp_addr_entry *e = &n->addrs[(i + k) & mask];
+		if (e->state == SLOT_EMPTY)
+			return NULL;
+		if (e->state == SLOT_TOMBSTONE)
+			continue;
+		if (e->lan_idx == lan_idx && IN6_ARE_ADDR_EQUAL(&e->addr, a))
+			return e;
+	}
+	return NULL;
+}
+
 static void addr_install(drcom_ndp_t *n, struct ndp_addr_entry *e);
 
-/** Learn/refresh @p a as a downstream address; installs kernel state when
- *  the relay is enabled. */
-static void addr_learn(drcom_ndp_t *n, const struct in6_addr *a)
+/** Learn/refresh @p a as a downstream address living on LAN @p lan_idx;
+ *  installs kernel state when the relay is enabled.  The table is keyed
+ *  by (addr, LAN): a host that moves between segments simply creates a
+ *  new entry; the old one expires via the normal TTL/GC. */
+static void addr_learn(drcom_ndp_t *n, const struct in6_addr *a, int lan_idx)
 {
-	struct ndp_addr_entry *e = addr_find_slot(n, a);
+	struct ndp_addr_entry *e = addr_find_slot(n, a, lan_idx);
 	if (e) {
 		e->last_seen_ms = now_ms();
 		e->refresh_deadline_ms = 0;
@@ -257,6 +329,7 @@ static void addr_learn(drcom_ndp_t *n, const struct in6_addr *a)
 			memset(slot, 0, sizeof(*slot));
 			slot->state = SLOT_USED;
 			slot->addr = *a;
+			slot->lan_idx = lan_idx;
 			slot->last_seen_ms = now_ms();
 			n->addr_count++;
 			drcom_log_debug("ipv6 relay: learned downstream address");
@@ -267,22 +340,44 @@ static void addr_learn(drcom_ndp_t *n, const struct in6_addr *a)
 	}
 }
 
+/** True when another live entry carries the same address and still owns
+ *  the kernel state (a host that moved segments before its old entry
+ *  expired). */
+static bool addr_has_installed_sibling(const drcom_ndp_t *n,
+									   const struct ndp_addr_entry *e)
+{
+	for (size_t i = 0; i < n->addr_cap; i++) {
+		const struct ndp_addr_entry *o = &n->addrs[i];
+		if (o == e || o->state != SLOT_USED || !o->installed)
+			continue;
+		if (IN6_ARE_ADDR_EQUAL(&o->addr, &e->addr))
+			return true;
+	}
+	return false;
+}
+
 static void addr_uninstall(drcom_ndp_t *n, struct ndp_addr_entry *e)
 {
 	if (!e->installed)
 		return;
-	int r1 = drcom_netlink_neigh_proxy(n->up_idx, &e->addr, false);
-	int r2 = drcom_netlink_route_host(n->down_idx, &e->addr, false);
-	if (r1 < 0 || r2 < 0)
-		drcom_log_warn(
-			"ipv6 relay: removing state for a host failed: proxy=%d route=%d", r1, r2);
+	/* Kernel state is shared per address: only the last owning entry
+	 *  for an address may remove it. */
+	if (!addr_has_installed_sibling(n, e)) {
+		int r1 = drcom_netlink_neigh_proxy(n->up_idx, &e->addr, false);
+		int r2 = drcom_netlink_route_host(n->lans[e->lan_idx].ifidx, &e->addr, false);
+		if (r1 < 0 || r2 < 0)
+			drcom_log_warn("ipv6 relay: removing state for a host failed: proxy=%d "
+						   "route=%d",
+						   r1,
+						   r2);
+	}
 	e->installed = false;
 }
 
 static void addr_install(drcom_ndp_t *n, struct ndp_addr_entry *e)
 {
 	int r1 = drcom_netlink_neigh_proxy(n->up_idx, &e->addr, true);
-	int r2 = drcom_netlink_route_host(n->down_idx, &e->addr, true);
+	int r2 = drcom_netlink_route_host(n->lans[e->lan_idx].ifidx, &e->addr, true);
 	if (r1 < 0 || r2 < 0) {
 		drcom_log_warn(
 			"ipv6 relay: installing state for a host failed: proxy=%d route=%d", r1, r2);
@@ -311,16 +406,19 @@ static struct ndp_probe *probe_find(drcom_ndp_t *n, const struct in6_addr *targe
 	return NULL;
 }
 
-static void probe_send_ns(drcom_ndp_t *n, const struct in6_addr *target)
+static void
+probe_send_ns_on(drcom_ndp_t *n, struct ndp_lan *l, const struct in6_addr *target)
 {
+	if (!l->have_ll)
+		return;
 	uint8_t ns[64];
-	size_t len = drcom_icmp6_build_ns(ns, sizeof(ns), target, n->down_mac);
-	if (!len || !n->have_down_ll)
+	size_t len = drcom_icmp6_build_ns(ns, sizeof(ns), target, l->mac);
+	if (!len)
 		return;
 
 	struct in6_addr dst;
 	drcom_icmp6_solicited_node(target, &dst);
-	/* Sent via the downstream raw socket; NA replies arrive unicast. */
+	/* Sent via the LAN raw socket; NA replies arrive unicast. */
 	struct iovec iov = {ns, len};
 	struct sockaddr_in6 to = {0};
 	to.sin6_family = AF_INET6;
@@ -338,12 +436,27 @@ static void probe_send_ns(drcom_ndp_t *n, const struct in6_addr *target)
 	c->cmsg_type = IPV6_PKTINFO;
 	c->cmsg_len = CMSG_LEN(sizeof(struct in6_pktinfo));
 	struct in6_pktinfo *pi = (struct in6_pktinfo *)CMSG_DATA(c);
-	pi->ipi6_ifindex = (unsigned)n->down_idx;
-	pi->ipi6_addr = n->down_ll;
-	(void)sendmsg(n->down_icmp_fd, &msg, MSG_DONTWAIT);
+	pi->ipi6_ifindex = (unsigned)l->ifidx;
+	pi->ipi6_addr = l->ll;
+	(void)sendmsg(l->icmp_fd, &msg, MSG_DONTWAIT);
+}
+
+/** Send one probe NS round: on the given LAN only (lan_idx >= 0, used
+ *  for liveness refresh probes of a known entry) or on every LAN
+ *  (lan_idx < 0, used for upstream-initiated lookups of an unknown
+ *  address). */
+static void probe_send_ns(drcom_ndp_t *n, int lan_idx, const struct in6_addr *target)
+{
+	if (lan_idx >= 0) {
+		probe_send_ns_on(n, &n->lans[lan_idx], target);
+		return;
+	}
+	for (unsigned i = 0; i < n->n_lans; i++)
+		probe_send_ns_on(n, &n->lans[i], target);
 }
 
 static void probe_start(drcom_ndp_t *n,
+						int lan_idx,
 						const struct in6_addr *target,
 						const struct in6_addr *requester)
 {
@@ -367,7 +480,7 @@ static void probe_start(drcom_ndp_t *n,
 		drcom_log_debug("ipv6 relay: probe slots exhausted");
 		return;
 	}
-	probe_send_ns(n, target);
+	probe_send_ns(n, lan_idx, target);
 
 	if (requester) {
 		for (int i = 0; i < ND_PENDING_SLOTS; i++) {
@@ -387,13 +500,17 @@ static void probe_start(drcom_ndp_t *n,
 	}
 }
 
-/** NA for a probed target confirmed: learn + answer pending requesters. */
-static void probe_confirm(drcom_ndp_t *n, const struct in6_addr *target)
+/** NA for a probed target confirmed on @p lan_idx: learn (when >= 0,
+ *  the NA arrived on a LAN socket and tells us where the host lives;
+ *  a WAN-side NA cannot be attributed to a LAN and only serves to
+ *  answer pending requesters) + answer pending requesters. */
+static void probe_confirm(drcom_ndp_t *n, int lan_idx, const struct in6_addr *target)
 {
 	struct ndp_probe *pr = probe_find(n, target);
 	if (pr) {
 		pr->active = false;
-		addr_learn(n, target);
+		if (lan_idx >= 0)
+			addr_learn(n, target, lan_idx);
 	}
 
 	uint8_t na[64];
@@ -440,9 +557,11 @@ static void probes_clear(drcom_ndp_t *n)
 
 /* ---- RA construction ---- */
 
-/** Build the RA we advertise downstream, with lifetimes decayed since the
- *  last upstream RA (or zeroed when invalidating, RFC 4862 5.5.3). */
-static size_t build_relayed_ra(drcom_ndp_t *n, uint8_t *out, size_t cap, bool invalidate)
+/** Build the RA we advertise on @p l's LAN, with lifetimes decayed since
+ *  the last upstream RA (or zeroed when invalidating, RFC 4862 5.5.3).
+ *  The SLLA carries this LAN's MAC. */
+static size_t build_relayed_ra(
+	drcom_ndp_t *n, struct ndp_lan *l, uint8_t *out, size_t cap, bool invalidate)
 {
 	drcom_icmp6_ra_info_t ra = n->ra;
 
@@ -479,7 +598,7 @@ static size_t build_relayed_ra(drcom_ndp_t *n, uint8_t *out, size_t cap, bool in
 		.clear_managed_other = true,
 		.relay_mtu = n->conf.relay_mtu != 0,
 		.include_slla = true,
-		.slla = n->down_mac,
+		.slla = l->mac,
 	};
 	return drcom_icmp6_build_ra(out, cap, &ra, &opts);
 }
@@ -515,52 +634,61 @@ static int icmp6_send_on(int fd,
 	return 0;
 }
 
-static int send_ra(drcom_ndp_t *n, bool mcast, const struct in6_addr *to)
+static int
+send_ra(drcom_ndp_t *n, struct ndp_lan *l, bool mcast, const struct in6_addr *to)
 {
-	if (!n->started || !n->enabled || !n->upstream_seen || n->downstream_router_seen ||
-		!n->down_link || !n->have_down_ll)
+	if (!n->started || !n->enabled || !n->upstream_seen || l->router_seen || !l->link ||
+		!l->have_ll)
 		return -ESTALE;
 
 	uint8_t buf[ND_MAX_PACKET];
-	size_t len = build_relayed_ra(n, buf, sizeof(buf), false);
+	size_t len = build_relayed_ra(n, l, buf, sizeof(buf), false);
 	if (!len)
 		return -EMSGSIZE;
 
 	static const struct in6_addr all_nodes = {
 		.s6_addr = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
 	struct in6_addr dst = mcast ? all_nodes : *to;
-	int r = icmp6_send_on(n->down_icmp_fd, n->down_idx, &n->down_ll, &dst, buf, len);
+	int r = icmp6_send_on(l->icmp_fd, l->ifidx, &l->ll, &dst, buf, len);
 	if (r < 0)
-		drcom_log_warn("ipv6 relay: RA send failed: %s", strerror(-r));
+		drcom_log_warn("ipv6 relay: RA send on %s failed: %s", l->name, strerror(-r));
 	else if (mcast)
-		drcom_log_debug("ipv6 relay: relayed RA to ff02::1 (%zu bytes, lifetime %u)",
-						len,
-						(unsigned)n->ra.router_lifetime);
+		drcom_log_debug(
+			"ipv6 relay: relayed RA to ff02::1 on %s (%zu bytes, lifetime %u)",
+			l->name,
+			len,
+			(unsigned)n->ra.router_lifetime);
 	if (mcast)
-		n->last_mcast_ra_ms = now_ms();
+		l->last_mcast_ra_ms = now_ms();
 	return r;
 }
 
-/** One lifetime-0 RA to deprecate the advertised prefix (RFC 4861 6.2.5). */
-static int send_invalidation_ra(drcom_ndp_t *n)
+/** One lifetime-0 RA on every LAN to deprecate the advertised prefixes
+ *  (RFC 4861 6.2.5). */
+static void send_invalidation_ra(drcom_ndp_t *n)
 {
-	if (!n->started || !n->upstream_seen || !n->down_link || !n->have_down_ll)
-		return -ESTALE;
+	if (!n->started || !n->upstream_seen)
+		return;
 
 	uint8_t buf[ND_MAX_PACKET];
-	size_t len = build_relayed_ra(n, buf, sizeof(buf), true);
-	if (!len)
-		return -EMSGSIZE;
-
 	static const struct in6_addr all_nodes = {
 		.s6_addr = {0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
-	int r =
-		icmp6_send_on(n->down_icmp_fd, n->down_idx, &n->down_ll, &all_nodes, buf, len);
-	if (r < 0)
-		drcom_log_warn("ipv6 relay: invalidation RA send failed: %s", strerror(-r));
-	else
-		drcom_log_notice("ipv6 relay: sent invalidation RA (lifetime 0)");
-	return r;
+
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		struct ndp_lan *l = &n->lans[i];
+		if (!l->link || !l->have_ll)
+			continue;
+		size_t len = build_relayed_ra(n, l, buf, sizeof(buf), true);
+		if (!len)
+			continue;
+		int r = icmp6_send_on(l->icmp_fd, l->ifidx, &l->ll, &all_nodes, buf, len);
+		if (r < 0)
+			drcom_log_warn(
+				"ipv6 relay: invalidation RA on %s failed: %s", l->name, strerror(-r));
+		else
+			drcom_log_notice("ipv6 relay: sent invalidation RA on %s (lifetime 0)",
+							 l->name);
+	}
 }
 
 /** Send an RS upstream to refresh RA state (odhcpd-style re-trigger). */
@@ -586,51 +714,63 @@ static void send_rs_upstream(drcom_ndp_t *n)
 		drcom_log_debug("ipv6 relay: sent RS upstream");
 }
 
-/* ---- jitter timer (RFC 4861 6.2.6 RA delay) ---- */
+/* ---- jitter timers (RFC 4861 6.2.6 RA delay, one per LAN) ---- */
 
 static int on_ra_jitter(sd_event_source *s, uint64_t usec, void *userdata);
 
-static void schedule_ra(drcom_ndp_t *n, bool mcast, const struct in6_addr *to)
+/** Schedule a jittered RA on one LAN (unicast reply or multicast).  Each
+ *  LAN draws its own delay and keeps its own MinDelayBetweenRAs budget. */
+static void
+schedule_ra_on(drcom_ndp_t *n, struct ndp_lan *l, bool mcast, const struct in6_addr *to)
 {
-	if (!n->started || !n->enabled || !n->upstream_seen || n->downstream_router_seen)
+	if (!n->started || !n->enabled || !n->upstream_seen || l->router_seen)
 		return;
-	if (mcast && now_ms() - n->last_mcast_ra_ms < ND_MIN_DELAY_BETWEEN_RAS_MS)
+	if (mcast && now_ms() - l->last_mcast_ra_ms < ND_MIN_DELAY_BETWEEN_RAS_MS)
 		return; /* rate limited: the periodic RA carries the state */
 
-	n->jitter_mcast = mcast;
+	l->jitter_mcast = mcast;
 	if (!mcast && to)
-		n->jitter_dst = *to;
+		l->jitter_dst = *to;
 
-	if (n->jitter_src)
+	if (l->jitter_src)
 		return; /* one already scheduled: latest state is cached anyway */
 
 	uint64_t delay = rand_below(ND_MAX_RA_DELAY_MS) + 1;
 	uint64_t at;
 	sd_event_now(n->event, CLOCK_MONOTONIC, &at);
 	int r = sd_event_add_time(n->event,
-							  &n->jitter_src,
+							  &l->jitter_src,
 							  CLOCK_MONOTONIC,
 							  at + delay * UINT64_C(1000),
 							  1,
 							  on_ra_jitter,
-							  n);
+							  l);
 	if (r < 0) {
-		n->jitter_src = NULL;
-		(void)send_ra(n, mcast, to);
+		l->jitter_src = NULL;
+		(void)send_ra(n, l, mcast, to);
 	}
+}
+
+/** Schedule a jittered multicast RA on every LAN (e.g. an upstream RA
+ *  just refreshed our cache). */
+static void schedule_ra_all_lans(drcom_ndp_t *n)
+{
+	for (unsigned i = 0; i < n->n_lans; i++)
+		schedule_ra_on(n, &n->lans[i], true, NULL);
 }
 
 static int on_ra_jitter(sd_event_source *s, uint64_t usec, void *userdata)
 {
 	(void)usec;
-	drcom_ndp_t *n = userdata;
-	n->jitter_src = NULL;
+	struct ndp_lan *l = userdata;
+	drcom_ndp_t *n = lan_owner(l);
+	l->jitter_src = NULL;
 	sd_event_source_unref(s);
 
-	if (n->jitter_mcast)
-		(void)send_ra(n, true, NULL);
+	if (l->jitter_mcast)
+		(void)send_ra(n, l, true, NULL);
 	else
-		(void)send_ra(n, false, &n->jitter_dst);
+		(void)send_ra(n, l, false, &l->jitter_dst);
 	return 0;
 }
 
@@ -644,13 +784,18 @@ struct icmp6_rx {
 	size_t msg_len;
 };
 
-static void handle_up_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx);
-static void handle_down_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx);
+static void
+handle_up_icmp_msg(drcom_ndp_t *n, struct ndp_lan *lan, const struct icmp6_rx *rx);
+static void
+handle_down_icmp_msg(drcom_ndp_t *n, struct ndp_lan *lan, const struct icmp6_rx *rx);
 
-/** Drain one raw ICMPv6 socket, extracting pktinfo/hoplimit cmsgs. */
-static int icmp6_rx_drain(int fd,
-						  void (*handler)(drcom_ndp_t *, const struct icmp6_rx *),
-						  drcom_ndp_t *n)
+/** Drain one raw ICMPv6 socket, extracting pktinfo/hoplimit cmsgs.
+ *  @p lan is NULL for the upstream socket, the owning LAN otherwise. */
+static int
+icmp6_rx_drain(int fd,
+			   void (*handler)(drcom_ndp_t *, struct ndp_lan *, const struct icmp6_rx *),
+			   drcom_ndp_t *n,
+			   struct ndp_lan *lan)
 {
 	for (;;) {
 		uint8_t buf[ND_MAX_PACKET];
@@ -690,7 +835,7 @@ static int icmp6_rx_drain(int fd,
 				memcpy(&rx.hop_limit, CMSG_DATA(c), sizeof(int));
 			}
 		}
-		handler(n, &rx);
+		handler(n, lan, &rx);
 	}
 	return 0;
 }
@@ -699,19 +844,25 @@ static int on_up_icmp(sd_event_source *s, int fd, uint32_t revents, void *userda
 {
 	(void)s;
 	(void)revents;
-	return icmp6_rx_drain(fd, handle_up_icmp_msg, userdata);
+	return icmp6_rx_drain(fd, handle_up_icmp_msg, userdata, NULL);
 }
 
 static int on_down_icmp(sd_event_source *s, int fd, uint32_t revents, void *userdata)
 {
 	(void)s;
 	(void)revents;
-	return icmp6_rx_drain(fd, handle_down_icmp_msg, userdata);
+	drcom_ndp_t *n = userdata;
+	struct ndp_lan *l = lan_by_icmp_fd(n, fd);
+	if (!l)
+		return 0;
+	return icmp6_rx_drain(fd, handle_down_icmp_msg, n, l);
 }
 
 /** Upstream raw socket: RA (relay) and NA (probe confirmations). */
-static void handle_up_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
+static void
+handle_up_icmp_msg(drcom_ndp_t *n, struct ndp_lan *lan, const struct icmp6_rx *rx)
 {
+	(void)lan;
 	if (rx->hop_limit != DRCOM_ND_HOPLIMIT) {
 		drcom_log_debug("ipv6 relay: upstream ICMPv6 type %u dropped: hop limit %d",
 						rx->msg_len ? rx->msg[0] : 0,
@@ -752,11 +903,14 @@ static void handle_up_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
 
 		uint64_t max_ms = (uint64_t)n->conf.ra_max_interval_sec * 1000;
 		uint64_t min_ms = max_ms / 3;
-		n->next_periodic_ra_ms = now_ms() + min_ms + rand_below(max_ms - min_ms + 1);
+		for (unsigned i = 0; i < n->n_lans; i++) {
+			n->lans[i].next_periodic_ra_ms =
+				now_ms() + min_ms + rand_below(max_ms - min_ms + 1);
+		}
 
 		if (n->enabled) {
-			/* Event-driven relay: immediate (jittered) RA downstream. */
-			schedule_ra(n, true, NULL);
+			/* Event-driven relay: immediate (jittered) RA on every LAN. */
+			schedule_ra_all_lans(n);
 		}
 		return;
 	}
@@ -768,13 +922,14 @@ static void handle_up_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
 		int r = drcom_icmp6_parse_na(rx->msg, rx->msg_len, &target, &flags, &tlla);
 		if (r < 0)
 			return;
-		probe_confirm(n, &target);
+		probe_confirm(n, -1, &target);
 	}
 }
 
-/** Downstream raw socket: RS (reply + upstream refresh), RA (loop guard),
+/** LAN raw socket: RS (reply + upstream refresh), RA (per-LAN loop guard),
  *  NA (probe confirmations from LAN probes). */
-static void handle_down_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
+static void
+handle_down_icmp_msg(drcom_ndp_t *n, struct ndp_lan *l, const struct icmp6_rx *rx)
 {
 	if (rx->hop_limit != DRCOM_ND_HOPLIMIT)
 		return;
@@ -787,23 +942,24 @@ static void handle_down_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
 			return;
 
 		if (!IN6_IS_ADDR_UNSPECIFIED(&rx->src) && addr_in_prefixes(n, &rx->src))
-			addr_learn(n, &rx->src);
+			addr_learn(n, &rx->src, (int)l->idx);
 
 		if (n->enabled && n->upstream_seen) {
 			if (IN6_IS_ADDR_UNSPECIFIED(&rx->src))
-				schedule_ra(n, true, NULL); /* RFC 4861 6.2.6 */
+				schedule_ra_on(n, l, true, NULL); /* RFC 4861 6.2.6 */
 			else
-				schedule_ra(n, false, &rx->src);
+				schedule_ra_on(n, l, false, &rx->src);
 			send_rs_upstream(n); /* refresh upstream cache */
 		}
 		return;
 	}
 
 	if (rx->msg[0] == DRCOM_ICMP6_ROUTER_ADVERT) {
-		if (!n->downstream_router_seen)
+		if (!l->router_seen)
 			drcom_log_warn("ipv6 relay: RA from another router seen on the "
-						   "downstream interface; disabling RA relay");
-		n->downstream_router_seen = true;
+						   "downstream interface %s; disabling RA relay there",
+						   l->name);
+		l->router_seen = true;
 		return;
 	}
 
@@ -814,31 +970,37 @@ static void handle_down_icmp_msg(drcom_ndp_t *n, const struct icmp6_rx *rx)
 		int r = drcom_icmp6_parse_na(rx->msg, rx->msg_len, &target, &flags, &tlla);
 		if (r < 0)
 			return;
-		probe_confirm(n, &target);
+		probe_confirm(n, (int)l->idx, &target);
 	}
 }
 
 /* ---- AF_PACKET tap receive paths ---- */
 
-static int tap_drain(int fd, bool is_up, drcom_ndp_t *n);
+static int tap_drain(int fd, bool is_up, struct ndp_lan *lan, drcom_ndp_t *n);
 
 static int on_up_tap(sd_event_source *s, int fd, uint32_t revents, void *userdata)
 {
 	(void)s;
 	(void)revents;
-	return tap_drain(fd, true, userdata);
+	return tap_drain(fd, true, NULL, userdata);
 }
 
 static int on_down_tap(sd_event_source *s, int fd, uint32_t revents, void *userdata)
 {
 	(void)s;
 	(void)revents;
-	return tap_drain(fd, false, userdata);
+	drcom_ndp_t *n = userdata;
+	struct ndp_lan *l = lan_by_tap_fd(n, fd);
+	if (!l)
+		return 0;
+	return tap_drain(fd, false, l, n);
 }
 
-/** Handle one NS seen on a tap. */
+/** Handle one NS seen on a tap.  @p lan is the owning LAN for a
+ *  downstream tap, NULL for the upstream (WAN) tap. */
 static void handle_tap_ns(drcom_ndp_t *n,
 						  bool is_up,
+						  struct ndp_lan *lan,
 						  const struct sockaddr_ll *sll,
 						  const drcom_ipv6_pkt_t *ip,
 						  const uint8_t *msg,
@@ -850,20 +1012,20 @@ static void handle_tap_ns(drcom_ndp_t *n,
 	if (r < 0)
 		return;
 
-	const uint8_t *our_mac = is_up ? n->up_mac : n->down_mac;
+	const uint8_t *our_mac = is_up ? n->up_mac : lan->mac;
 	if (sll->sll_halen == 6 && memcmp(sll->sll_addr, our_mac, 6) == 0)
 		return; /* our own emission */
 
 	if (IN6_IS_ADDR_UNSPECIFIED(&ip->src)) {
 		/* DAD from a downstream host: learn the claimed address. */
 		if (!is_up && addr_in_prefixes(n, &target))
-			addr_learn(n, &target);
+			addr_learn(n, &target, (int)lan->idx);
 		return;
 	}
 
 	if (is_up) {
 		bool mcast = IN6_IS_ADDR_MULTICAST(&ip->dst);
-		struct ndp_addr_entry *e = addr_find_slot(n, &target);
+		struct ndp_addr_entry *e = addr_find_by_addr(n, &target);
 
 		if (e) {
 			/* Liveness evidence: NUD probe from upstream. */
@@ -883,15 +1045,15 @@ static void handle_tap_ns(drcom_ndp_t *n,
 		}
 
 		if (mcast && addr_in_prefixes(n, &target) && n->enabled)
-			probe_start(n, &target, &ip->src);
+			probe_start(n, -1, &target, &ip->src);
 	} else {
 		/* NS from a downstream host: learn its source address. */
 		if (addr_in_prefixes(n, &ip->src))
-			addr_learn(n, &ip->src);
+			addr_learn(n, &ip->src, (int)lan->idx);
 	}
 }
 
-static int tap_drain(int fd, bool is_up, drcom_ndp_t *n)
+static int tap_drain(int fd, bool is_up, struct ndp_lan *lan, drcom_ndp_t *n)
 {
 	for (;;) {
 		uint8_t buf[ND_MAX_PACKET];
@@ -916,7 +1078,7 @@ static int tap_drain(int fd, bool is_up, drcom_ndp_t *n)
 			continue;
 		if (ip.payload_len < 1 || ip.payload[0] != DRCOM_ICMP6_NEIGHBOR_SOLICIT)
 			continue;
-		handle_tap_ns(n, is_up, &sll, &ip, ip.payload, ip.payload_len);
+		handle_tap_ns(n, is_up, lan, &sll, &ip, ip.payload, ip.payload_len);
 	}
 	return 0;
 }
@@ -942,8 +1104,17 @@ static void on_link_event(int ifindex, const char *ifname, bool link_up, void *u
 		}
 		return;
 	}
-	if ((int)ifindex == n->down_idx)
-		n->down_link = link_up;
+	struct ndp_lan *l = lan_by_ifindex(n, (int)ifindex);
+	if (l) {
+		l->link = link_up;
+		if (link_up) {
+			struct in6_addr ll;
+			if (drcom_netlink_get_linklocal(l->name, &ll) == 0) {
+				l->ll = ll;
+				l->have_ll = true;
+			}
+		}
+	}
 }
 
 static void on_neigh_event(int ifindex,
@@ -956,7 +1127,8 @@ static void on_neigh_event(int ifindex,
 	drcom_ndp_t *n = userdata;
 	if (is_proxy || removed)
 		return; /* our own entries / removals are handled by our TTLs */
-	if (ifindex != n->down_idx)
+	struct ndp_lan *l = lan_by_ifindex(n, ifindex);
+	if (!l)
 		return;
 
 	switch (nud_state) {
@@ -972,10 +1144,10 @@ static void on_neigh_event(int ifindex,
 	}
 
 	if (addr_is_global(addr) && addr_in_prefixes(n, addr))
-		addr_learn(n, addr);
+		addr_learn(n, addr, (int)l->idx);
 }
 
-/** Entry collector for the startup dump. */
+/** Entry collector for the startup dumps (one per LAN). */
 static void on_dump_entry(int ifindex,
 						  const struct in6_addr *addr,
 						  bool is_proxy,
@@ -983,13 +1155,15 @@ static void on_dump_entry(int ifindex,
 						  bool removed,
 						  void *userdata)
 {
-	(void)ifindex;
 	(void)is_proxy;
 	(void)nud_state;
 	(void)removed;
 	drcom_ndp_t *n = userdata;
+	struct ndp_lan *l = lan_by_ifindex(n, ifindex);
+	if (!l)
+		return;
 	if (addr_is_global(addr) && addr_in_prefixes(n, addr))
-		addr_learn(n, addr);
+		addr_learn(n, addr, (int)l->idx);
 }
 
 /* ---- tick ---- */
@@ -1006,15 +1180,21 @@ static int on_tick(sd_event_source *s, uint64_t usec, void *userdata)
 		n->upstream_alive = false;
 		drcom_log_notice("ipv6 relay: upstream router lifetime expired");
 		if (n->enabled)
-			(void)send_invalidation_ra(n);
+			send_invalidation_ra(n);
 	}
 
-	/* Periodic safety RA while the upstream is alive. */
-	if (n->enabled && n->upstream_alive && now >= n->next_periodic_ra_ms) {
-		(void)send_ra(n, true, NULL);
-		uint64_t max_ms = (uint64_t)n->conf.ra_max_interval_sec * 1000;
-		uint64_t min_ms = max_ms / 3;
-		n->next_periodic_ra_ms = now + min_ms + rand_below(max_ms - min_ms + 1);
+	/* Periodic safety RAs while the upstream is alive, per LAN with
+	 *  independent jitter. */
+	if (n->enabled && n->upstream_alive) {
+		for (unsigned i = 0; i < n->n_lans; i++) {
+			struct ndp_lan *l = &n->lans[i];
+			if (now < l->next_periodic_ra_ms)
+				continue;
+			(void)send_ra(n, l, true, NULL);
+			uint64_t max_ms = (uint64_t)n->conf.ra_max_interval_sec * 1000;
+			uint64_t min_ms = max_ms / 3;
+			l->next_periodic_ra_ms = now + min_ms + rand_below(max_ms - min_ms + 1);
+		}
 	}
 
 	/* Refresh upstream state at 2/3 of the router lifetime. */
@@ -1030,7 +1210,7 @@ static int on_tick(sd_event_source *s, uint64_t usec, void *userdata)
 		if (p->tries < ND_PROBE_MAX_TRIES) {
 			p->tries++;
 			p->deadline_ms = now + ND_PROBE_RETRANS_MS;
-			probe_send_ns(n, &p->target);
+			probe_send_ns(n, -1, &p->target);
 		} else {
 			p->active = false;
 			/* Drop pendings for a target that never answered. */
@@ -1053,7 +1233,7 @@ static int on_tick(sd_event_source *s, uint64_t usec, void *userdata)
 		if (e->refresh_deadline_ms == 0) {
 			e->refresh_deadline_ms =
 				now + (uint64_t)ND_PROBE_MAX_TRIES * ND_PROBE_RETRANS_MS + 500;
-			probe_start(n, &e->addr, NULL);
+			probe_start(n, e->lan_idx, &e->addr, NULL);
 		} else if (now >= e->refresh_deadline_ms) {
 			addr_remove_entry(n, e);
 		}
@@ -1197,15 +1377,19 @@ drcom_ndp_t *drcom_ndp_new(const drcom_appconf_t *conf, sd_event *event)
 {
 	if (!conf || !event)
 		return NULL;
+	if (conf->n_ipv6_downstream_ifaces == 0) {
+		drcom_log_err("ipv6 relay: no downstream interface configured");
+		return NULL;
+	}
 
 	drcom_ndp_t *n = calloc(1, sizeof(*n));
 	if (!n)
 		return NULL;
 	n->conf = *conf;
 	n->event = event;
-	n->up_icmp_fd = n->down_icmp_fd = n->up_tap_fd = n->down_tap_fd = -1;
-	n->up_idx = n->down_idx = -1;
-	n->up_link = n->down_link = true; /* assume up; netlink corrects */
+	n->up_icmp_fd = n->up_tap_fd = -1;
+	n->up_idx = -1;
+	n->up_link = true; /* assume up; netlink corrects */
 
 	const char *up =
 		conf->ipv6_upstream_iface[0] ? conf->ipv6_upstream_iface : conf->interface;
@@ -1221,38 +1405,53 @@ drcom_ndp_t *drcom_ndp_new(const drcom_appconf_t *conf, sd_event *event)
 	} else {
 		snprintf(n->up_name, sizeof(n->up_name), "%s", up);
 	}
-	/* Temporary until the engine manages the full list: relay on the
-	 *  first configured downstream interface. */
-	snprintf(n->down_name, sizeof(n->down_name), "%s", conf->ipv6_downstream_ifaces[0]);
-	if (conf->n_ipv6_downstream_ifaces > 1)
-		drcom_log_warn("ipv6 relay: %u downstream interfaces configured; "
-					   "only '%s' is used for now",
-					   conf->n_ipv6_downstream_ifaces,
-					   n->down_name);
 
 	unsigned up_idx = if_nametoindex(n->up_name);
-	unsigned down_idx = if_nametoindex(n->down_name);
-	if (up_idx == 0 || down_idx == 0) {
-		drcom_log_err("ipv6 relay: interface '%s' or '%s' does not exist",
-					  n->up_name,
-					  n->down_name);
+	if (up_idx == 0) {
+		drcom_log_err("ipv6 relay: interface '%s' does not exist", n->up_name);
 		free(n);
 		return NULL;
 	}
 	n->up_idx = (int)up_idx;
-	n->down_idx = (int)down_idx;
-
-	if (drcom_get_mac(n->up_name, n->up_mac) < 0 ||
-		drcom_get_mac(n->down_name, n->down_mac) < 0) {
-		drcom_log_err(
-			"ipv6 relay: cannot read MAC of '%s'/'%s'", n->up_name, n->down_name);
+	if (drcom_get_mac(n->up_name, n->up_mac) < 0) {
+		drcom_log_err("ipv6 relay: cannot read MAC of '%s'", n->up_name);
 		free(n);
 		return NULL;
 	}
 	if (drcom_netlink_get_linklocal(n->up_name, &n->up_ll) == 0)
 		n->have_up_ll = true;
-	if (drcom_netlink_get_linklocal(n->down_name, &n->down_ll) == 0)
-		n->have_down_ll = true;
+
+	/* Resolve every configured downstream interface into a LAN slot. */
+	for (unsigned i = 0; i < conf->n_ipv6_downstream_ifaces; i++) {
+		struct ndp_lan *l = &n->lans[n->n_lans];
+		memset(l, 0, sizeof(*l));
+		l->idx = n->n_lans;
+		l->icmp_fd = l->tap_fd = -1;
+		l->link = true; /* assume up; netlink corrects */
+		snprintf(l->name, sizeof(l->name), "%s", conf->ipv6_downstream_ifaces[i]);
+
+		unsigned idx = if_nametoindex(l->name);
+		if (idx == 0) {
+			drcom_log_err("ipv6 relay: downstream interface '%s' does not exist",
+						  l->name);
+			free(n);
+			return NULL;
+		}
+		l->ifidx = (int)idx;
+		if (drcom_get_mac(l->name, l->mac) < 0) {
+			drcom_log_err("ipv6 relay: cannot read MAC of '%s'", l->name);
+			free(n);
+			return NULL;
+		}
+		if (l->ifidx == n->up_idx) {
+			drcom_log_err("ipv6 relay: '%s' is both upstream and downstream", l->name);
+			free(n);
+			return NULL;
+		}
+		if (drcom_netlink_get_linklocal(l->name, &l->ll) == 0)
+			l->have_ll = true;
+		n->n_lans++;
+	}
 
 	size_t cap = 64;
 	while (cap < (size_t)conf->max_addresses * 2)
@@ -1264,11 +1463,13 @@ drcom_ndp_t *drcom_ndp_new(const drcom_appconf_t *conf, sd_event *event)
 		return NULL;
 	}
 
-	drcom_log_info("ipv6 relay: upstream %s (idx %d), downstream %s (idx %d)",
+	drcom_log_info("ipv6 relay: upstream %s (idx %d), %u downstream interface(s)",
 				   n->up_name,
 				   n->up_idx,
-				   n->down_name,
-				   n->down_idx);
+				   n->n_lans);
+	for (unsigned i = 0; i < n->n_lans; i++)
+		drcom_log_info(
+			"ipv6 relay: downstream %s (idx %d)", n->lans[i].name, n->lans[i].ifidx);
 	return n;
 }
 
@@ -1297,45 +1498,52 @@ int drcom_ndp_start(drcom_ndp_t *n)
 		drcom_log_err("ipv6 relay: upstream ICMPv6 socket: %s", strerror(-n->up_icmp_fd));
 		return n->up_icmp_fd;
 	}
-	const struct in6_addr down_groups[] = {all_nodes, all_routers};
-	n->down_icmp_fd = open_icmp6_socket(n->down_name,
-										n->down_idx,
-										down_types,
-										sizeof(down_types) / sizeof(down_types[0]),
-										down_groups,
-										2);
-	if (n->down_icmp_fd < 0) {
-		drcom_log_err("ipv6 relay: downstream ICMPv6 socket: %s",
-					  strerror(-n->down_icmp_fd));
-		goto fail;
-	}
 	n->up_tap_fd = open_tap_socket(n->up_idx);
 	if (n->up_tap_fd < 0) {
 		drcom_log_err("ipv6 relay: upstream AF_PACKET tap: %s", strerror(-n->up_tap_fd));
 		goto fail;
 	}
-	n->down_tap_fd = open_tap_socket(n->down_idx);
-	if (n->down_tap_fd < 0) {
-		drcom_log_err("ipv6 relay: downstream AF_PACKET tap: %s",
-					  strerror(-n->down_tap_fd));
-		goto fail;
+
+	const struct in6_addr down_groups[] = {all_nodes, all_routers};
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		struct ndp_lan *l = &n->lans[i];
+		l->icmp_fd = open_icmp6_socket(l->name,
+									   l->ifidx,
+									   down_types,
+									   sizeof(down_types) / sizeof(down_types[0]),
+									   down_groups,
+									   2);
+		if (l->icmp_fd < 0) {
+			drcom_log_err("ipv6 relay: downstream ICMPv6 socket on %s: %s",
+						  l->name,
+						  strerror(-l->icmp_fd));
+			goto fail;
+		}
+		l->tap_fd = open_tap_socket(l->ifidx);
+		if (l->tap_fd < 0) {
+			drcom_log_err("ipv6 relay: downstream AF_PACKET tap on %s: %s",
+						  l->name,
+						  strerror(-l->tap_fd));
+			goto fail;
+		}
 	}
 
 	int r =
 		sd_event_add_io(n->event, &n->up_icmp_src, n->up_icmp_fd, EPOLLIN, on_up_icmp, n);
 	if (r < 0)
 		goto fail;
-	r = sd_event_add_io(
-		n->event, &n->down_icmp_src, n->down_icmp_fd, EPOLLIN, on_down_icmp, n);
-	if (r < 0)
-		goto fail;
 	r = sd_event_add_io(n->event, &n->up_tap_src, n->up_tap_fd, EPOLLIN, on_up_tap, n);
 	if (r < 0)
 		goto fail;
-	r = sd_event_add_io(
-		n->event, &n->down_tap_src, n->down_tap_fd, EPOLLIN, on_down_tap, n);
-	if (r < 0)
-		goto fail;
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		struct ndp_lan *l = &n->lans[i];
+		r = sd_event_add_io(n->event, &l->icmp_src, l->icmp_fd, EPOLLIN, on_down_icmp, n);
+		if (r < 0)
+			goto fail;
+		r = sd_event_add_io(n->event, &l->tap_src, l->tap_fd, EPOLLIN, on_down_tap, n);
+		if (r < 0)
+			goto fail;
+	}
 
 	r = drcom_netlink_new_full(
 		&n->nlm, n->event, RTMGRP_LINK | RTMGRP_NEIGH, on_link_event, on_neigh_event, n);
@@ -1356,11 +1564,14 @@ int drcom_ndp_start(drcom_ndp_t *n)
 
 	warn_missing_sysctls(n);
 
-	/* Re-learn hosts the kernel already knows on the downstream link. */
-	(void)drcom_netlink_dump_neigh(n->down_idx, on_dump_entry, n);
+	/* Re-learn hosts the kernel already knows on every downstream link. */
+	for (unsigned i = 0; i < n->n_lans; i++)
+		(void)drcom_netlink_dump_neigh(n->lans[i].ifidx, on_dump_entry, n);
 
 	n->started = true;
-	drcom_log_info("ipv6 relay: engine started (learning until authenticated)");
+	drcom_log_info("ipv6 relay: engine started on %u downstream interface(s) "
+				   "(learning until authenticated)",
+				   n->n_lans);
 	return 0;
 
 fail:
@@ -1386,34 +1597,43 @@ int drcom_ndp_stop(drcom_ndp_t *n)
 	if (n->tick_src)
 		sd_event_source_unref(n->tick_src);
 	n->tick_src = NULL;
-	if (n->jitter_src)
-		sd_event_source_unref(n->jitter_src);
-	n->jitter_src = NULL;
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		struct ndp_lan *l = &n->lans[i];
+		if (l->jitter_src)
+			sd_event_source_unref(l->jitter_src);
+		l->jitter_src = NULL;
+		if (l->icmp_src)
+			sd_event_source_unref(l->icmp_src);
+		l->icmp_src = NULL;
+		if (l->tap_src)
+			sd_event_source_unref(l->tap_src);
+		l->tap_src = NULL;
+	}
 	if (n->nlm)
 		drcom_netlink_free(n->nlm);
 	n->nlm = NULL;
 	if (n->up_icmp_src)
 		sd_event_source_unref(n->up_icmp_src);
 	n->up_icmp_src = NULL;
-	if (n->down_icmp_src)
-		sd_event_source_unref(n->down_icmp_src);
-	n->down_icmp_src = NULL;
 	if (n->up_tap_src)
 		sd_event_source_unref(n->up_tap_src);
 	n->up_tap_src = NULL;
-	if (n->down_tap_src)
-		sd_event_source_unref(n->down_tap_src);
-	n->down_tap_src = NULL;
 
 	if (n->up_icmp_fd >= 0)
 		close(n->up_icmp_fd);
-	if (n->down_icmp_fd >= 0)
-		close(n->down_icmp_fd);
+	n->up_icmp_fd = -1;
 	if (n->up_tap_fd >= 0)
 		close(n->up_tap_fd);
-	if (n->down_tap_fd >= 0)
-		close(n->down_tap_fd);
-	n->up_icmp_fd = n->down_icmp_fd = n->up_tap_fd = n->down_tap_fd = -1;
+	n->up_tap_fd = -1;
+	for (unsigned i = 0; i < n->n_lans; i++) {
+		struct ndp_lan *l = &n->lans[i];
+		if (l->icmp_fd >= 0)
+			close(l->icmp_fd);
+		l->icmp_fd = -1;
+		if (l->tap_fd >= 0)
+			close(l->tap_fd);
+		l->tap_fd = -1;
+	}
 
 	n->started = false;
 	n->enabled = false;
@@ -1442,8 +1662,10 @@ void drcom_ndp_set_enabled(drcom_ndp_t *n, bool enabled)
 				addr_install(n, &n->addrs[i]);
 		}
 		if (n->upstream_seen) {
-			n->last_mcast_ra_ms = 0; /* bypass the rate limit once */
-			schedule_ra(n, true, NULL);
+			for (unsigned i = 0; i < n->n_lans; i++) {
+				n->lans[i].last_mcast_ra_ms = 0; /* bypass the rate limit once */
+				schedule_ra_on(n, &n->lans[i], true, NULL);
+			}
 		}
 		send_rs_upstream(n);
 		return;
@@ -1474,18 +1696,24 @@ const char *drcom_ndp_status(const drcom_ndp_t *n)
 	if (!n)
 		return "relay off";
 	unsigned hosts = (unsigned)n->addr_count;
+	unsigned lans = n->n_lans;
 	if (!n->upstream_seen)
-		snprintf(
-			(char *)n->status_buf, sizeof(n->status_buf), "relay idle (%u hosts)", hosts);
+		snprintf((char *)n->status_buf,
+				 sizeof(n->status_buf),
+				 "relay idle (%u lans, %u hosts)",
+				 lans,
+				 hosts);
 	else if (n->enabled)
 		snprintf((char *)n->status_buf,
 				 sizeof(n->status_buf),
-				 "relay active (%u hosts)",
+				 "relay active (%u lans, %u hosts)",
+				 lans,
 				 hosts);
 	else
 		snprintf((char *)n->status_buf,
 				 sizeof(n->status_buf),
-				 "relay standby (%u hosts)",
+				 "relay standby (%u lans, %u hosts)",
+				 lans,
 				 hosts);
 	return n->status_buf;
 }
