@@ -13,6 +13,7 @@ inc = include_directories('.')
 lib_sources = files(
     'cpufeatures.c',
     'crypto.c',
+    'dhcp4pkt.c',
     'dns.c',
     'icmp6.c',
     'ndp.c',
