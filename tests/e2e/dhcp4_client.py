@@ -109,9 +109,17 @@ class Client:
         self.mac = self.chaddr[:6]
 
         # Send path: proper source port 68 (0.0.0.0 until configured).
+        # SO_BINDTODEVICE scopes the route lookup to the interface —
+        # without it a namespace with no IPv4 address has no route for
+        # even the limited broadcast ("Network is unreachable").
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            self.sock.setsockopt(socket.SOL_SOCKET, 25,  # SO_BINDTODEVICE
+                                 iface.encode() + b"\x00")
+        except OSError:
+            pass
         self.sock.bind(("", 68))
 
         # Receive path: every IPv4 frame on the interface.
