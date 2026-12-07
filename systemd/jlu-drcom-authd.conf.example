@@ -49,16 +49,27 @@ Foreground = false
 
 [IPv6Relay]
 # Same-/64 IPv6 relay: re-originate upstream Router Advertisements on the
-# downstream interface (hosts SLAAC addresses from the campus /64) and
-# proxy Neighbor Discovery so upstream can resolve downstream hosts.
+# downstream interface(s) (hosts SLAAC addresses from the campus /64)
+# and proxy Neighbor Discovery so upstream can resolve downstream hosts.
 # Requires: net.ipv6.conf.all.forwarding=1, accept_ra=2 on the upstream
 # interface, and the sysctl.d snippet shipped with the package
 # (net.ipv6.conf.all.proxy_ndp=1).  See docs/ipv6-relay.md.
 # Enabled = true
 # Upstream (WAN) interface; empty = the [Network] Interface.
 # UpstreamIface = eth0
-# Downstream (LAN) interface; required when Enabled.
+# Downstream (LAN) interfaces; required when Enabled.  Comma-separated
+# list, 1..8 entries — every listed segment is served by one engine.
 DownstreamIface = br0
+# Extra prefixes (addr/plen, repeatable, up to 8) announced in every
+# re-originated RA in addition to the relayed upstream PIOs, e.g. a
+# local ULA for intra-LAN routing.  Advertised with the same flag
+# policy as relayed prefixes (A kept, L clear); overlaps and
+# non-unicast ranges are rejected at parse time.  With extras
+# configured the relay advertises even before/without an upstream RA.
+# ExtraPrefix = fd12:3456:789a::/64
+# Lifetimes of extra prefixes, seconds.
+# ExtraPrefixValidSec = 86400
+# ExtraPrefixPreferredSec = 14400
 # Periodic safety RA interval, 4..1800 (RFC 4861 MaxRtrAdvInterval).
 # MaxRtrAdvIntervalSec = 600
 # Router lifetime advertised downstream: 0 = copy the upstream value
@@ -70,3 +81,35 @@ DownstreamIface = br0
 # MaxAddresses = 4096
 # Relay the upstream MTU option in re-originated RAs.
 # RelayMtu = true
+
+[Dhcp4]
+# IPv4 DHCP server: hand out the shared pool below on every listed
+# interface, sticky per client (the same device keeps the same address
+# unless it is actively leased to someone else).  Same-segment traffic
+# stays L2-direct; cross-segment traffic is routed via per-lease /32
+# host routes, with proxy_arp answering cross-segment ARP (enabled by
+# the daemon on each serving interface).  NOT gated on the Drcom auth
+# state: the LAN keeps working through auth blips.
+# See docs/dhcp4.md.
+# Enabled = true
+# Served interfaces (comma-separated, 1..8, each must hold an address
+# inside the pool).  Required when Enabled.
+# Interfaces = br0, lan1
+# The shared pool, a.b.c.d/plen with plen 20..30.  Required when Enabled.
+# Pool = 10.1.0.0/24
+# Lease time, seconds (>= 60).
+# LeaseTimeSec = 43200
+# Renewal (T1) / rebinding (T2) overrides; 0 = lease/2 and 7*lease/8.
+# RenewalTimeSec = 0
+# RebindingTimeSec = 0
+# Option 3 (router); 0/auto = the receiving interface's own address.
+# Router = 10.1.0.1
+# Option 6 (DNS), comma-separated; empty = the [Network] DnsServer when
+# it is an IPv4 literal, else omitted.
+# Dns = 10.10.10.10, 10.10.10.11
+# Option 15 (domain name); empty = omitted.
+# DomainName = example.org
+# Active lease cap; 0 = pool size.
+# MaxLeases = 0
+# Lease file (dnsmasq-compatible text format; sticky across restarts).
+# LeaseFile = /var/lib/jlu-drcom-authd/dhcp4.leases

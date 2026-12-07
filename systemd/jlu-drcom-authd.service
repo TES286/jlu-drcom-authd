@@ -25,9 +25,11 @@ Restart=on-failure
 RestartSec=5s
 
 # Hardening
-# CAP_NET_RAW: raw ICMPv6 + AF_PACKET sockets for the IPv6Relay feature;
-# CAP_NET_ADMIN: rtnetlink NTF_PROXY/ /128-route programming.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+# CAP_NET_RAW: raw ICMPv6 + AF_PACKET sockets (IPv6Relay, DHCPv4
+# replies via cooked AF_PACKET);
+# CAP_NET_ADMIN: rtnetlink NTF_PROXY / host-route programming;
+# CAP_NET_BIND_SERVICE: binding the DHCPv4 server port 67.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
