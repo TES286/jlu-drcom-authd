@@ -269,10 +269,13 @@ exit 0
 
     # ---- helpers over the hand-crafted client ----
 
-    def client(self, nsname, iface, *args, timeout=30):
-        """Run dhcp4_client.py inside @p nsname; returns its stdout."""
+    def client(self, nsname, iface, *args, timeout=30, check=True):
+        """Run dhcp4_client.py inside @p nsname; returns its stdout.
+
+        A NAK exits 1 by design, so NAK-expecting callers pass check=False
+        and assert on the output."""
         out = ns(nsname, sys.executable, os.path.join(HERE, "dhcp4_client.py"),
-                 iface, *args, timeout=timeout)
+                 iface, *args, timeout=timeout, check=check)
         return out.strip()
 
     def host1_mac(self):
@@ -441,10 +444,10 @@ def main(daemon_path):
         print(f"[dhcp4-e2e] moved device kept {ip1}; /32 route followed",
               flush=True)
 
-        # 6. Out-of-pool REQUEST is NAKed.
+        # 6. Out-of-pool REQUEST is NAKed (the client exits 1 by design).
         out = rig.client("host2", "lan2-host", "request", h1,
-                         "10.99.0.5", sid, timeout=15)
-        assert out == "NAK", f"out-of-pool REQUEST not NAKed: {out}"
+                         "10.99.0.5", sid, timeout=15, check=False)
+        assert out.endswith("NAK"), f"out-of-pool REQUEST not NAKed: {out!r}"
         print("[dhcp4-e2e] out-of-pool REQUEST NAKed", flush=True)
 
         # 7. Unicast RENEWING REQUEST extends the lease.  (RELEASEd
