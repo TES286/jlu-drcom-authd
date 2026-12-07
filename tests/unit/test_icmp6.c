@@ -143,6 +143,93 @@ static void test_build_ra_managed_flags(void)
 	CHECK(out[5] == DRCOM_ND_RA_FLAG_PROXY, "flags 0x%x (want P only)", out[5]);
 }
 
+/* Re-origination with two extra prefixes appended after the relayed PIO:
+ * extra PIOs carry the same flag policy (A set, L clear). */
+static void test_build_ra_extra_prefixes(void)
+{
+	drcom_icmp6_ra_info_t ra;
+	int r = drcom_icmp6_parse_ra(ra_golden, sizeof(ra_golden), &ra);
+	CHECK(r == 0, "parse for build failed: %d", r);
+	if (r != 0)
+		return;
+
+	drcom_icmp6_extra_prefix_t extras[2];
+	inet_pton(AF_INET6, "fd12:3456:789a::", &extras[0].prefix);
+	extras[0].prefix_len = 64;
+	extras[0].valid_lifetime = 86400;
+	extras[0].preferred_lifetime = 14400;
+	inet_pton(AF_INET6, "2001:db8:1111:2222::", &extras[1].prefix);
+	extras[1].prefix_len = 64;
+	extras[1].valid_lifetime = 86400;
+	extras[1].preferred_lifetime = 14400;
+
+	static const uint8_t our_mac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+	drcom_icmp6_ra_build_opts_t opts = {
+		.set_proxy_flag = true,
+		.clear_onlink = true,
+		.clear_managed_other = true,
+		.relay_mtu = true,
+		.include_slla = true,
+		.slla = our_mac,
+		.extra_prefixes = extras,
+		.n_extra_prefixes = 2,
+	};
+
+	uint8_t out[256];
+	size_t n = drcom_icmp6_build_ra(out, sizeof(out), &ra, &opts);
+	size_t want = sizeof(ra_expected) + 2 * DRCOM_ND_OPT_PI_SIZE;
+	CHECK(n == want, "built %zu bytes, expected %zu", n, want);
+	if (n != want)
+		return;
+
+	/* Layout: header, SLLA, relayed PIO, extra PIOs, MTU.  The relayed
+	 * part matches ra_expected minus its trailing MTU option. */
+	size_t base = sizeof(ra_expected) - DRCOM_ND_OPT_MTU_SIZE;
+	CHECK(memcmp(out, ra_expected, base) == 0, "relayed part changed by extras");
+
+	/* Extra PIOs sit right after the relayed PIO, before the MTU. */
+	const struct drcom_nd_opt_pi *pi0 = (const struct drcom_nd_opt_pi *)(out + base);
+	CHECK(pi0->type == DRCOM_ND_OPT_PI && pi0->len == 4, "extra PIO 0 header");
+	CHECK(pi0->prefix_len == 64, "extra PIO 0 plen %u", pi0->prefix_len);
+	CHECK(pi0->flags == DRCOM_ND_OPT_PI_FLAG_AUTO,
+		  "extra PIO 0 flags 0x%x (want A only)",
+		  pi0->flags);
+	CHECK(ntohl(pi0->valid_lifetime) == 86400, "extra PIO 0 valid");
+	CHECK(ntohl(pi0->preferred_lifetime) == 14400, "extra PIO 0 preferred");
+	struct in6_addr want_pfx;
+	inet_pton(AF_INET6, "fd12:3456:789a::", &want_pfx);
+	CHECK(IN6_ARE_ADDR_EQUAL(&pi0->prefix, &want_pfx), "extra PIO 0 prefix");
+
+	const struct drcom_nd_opt_pi *pi1 =
+		(const struct drcom_nd_opt_pi *)(out + base + DRCOM_ND_OPT_PI_SIZE);
+	CHECK(pi1->flags == DRCOM_ND_OPT_PI_FLAG_AUTO, "extra PIO 1 flags 0x%x", pi1->flags);
+	inet_pton(AF_INET6, "2001:db8:1111:2222::", &want_pfx);
+	CHECK(IN6_ARE_ADDR_EQUAL(&pi1->prefix, &want_pfx), "extra PIO 1 prefix");
+
+	/* The MTU option still follows the last extra PIO. */
+	const struct drcom_nd_opt_mtu *mtu =
+		(const struct drcom_nd_opt_mtu *)(out + base + 2 * DRCOM_ND_OPT_PI_SIZE);
+	CHECK(mtu->type == DRCOM_ND_OPT_MTU && ntohl(mtu->mtu) == 1500, "MTU after extras");
+
+	/* The built RA parses back with all three prefixes. */
+	drcom_icmp6_ra_info_t back;
+	CHECK(drcom_icmp6_parse_ra(out, n, &back) == 0, "round-trip parse failed");
+	CHECK(back.n_prefixes == 3, "round-trip prefixes %u", back.n_prefixes);
+
+	/* Too-small buffer must refuse rather than truncate. */
+	CHECK(drcom_icmp6_build_ra(out, want - 1, &ra, &opts) == 0, "small cap accepted");
+	/* Zero extras with a NULL pointer is fine (backward compatible). */
+	opts.extra_prefixes = NULL;
+	opts.n_extra_prefixes = 0;
+	CHECK(drcom_icmp6_build_ra(out, sizeof(out), &ra, &opts) == sizeof(ra_expected),
+		  "no-extras build changed");
+
+	/* Nonzero count with a NULL pointer is refused, not dereferenced. */
+	opts.n_extra_prefixes = 2;
+	CHECK(drcom_icmp6_build_ra(out, sizeof(out), &ra, &opts) == 0,
+		  "NULL extras array accepted");
+}
+
 static void test_parse_rs_ns_na(void)
 {
 	/* RS with SLLA. */
@@ -326,6 +413,7 @@ int main(void)
 	test_parse_ra();
 	test_build_ra();
 	test_build_ra_managed_flags();
+	test_build_ra_extra_prefixes();
 	test_parse_rs_ns_na();
 	test_build_ns_na_rs();
 	test_solicited_node();

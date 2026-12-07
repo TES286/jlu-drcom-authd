@@ -232,11 +232,14 @@ size_t drcom_icmp6_build_ra(uint8_t *out,
 {
 	if (!out || !ra || !opts)
 		return 0;
+	if (opts->n_extra_prefixes > 0 && !opts->extra_prefixes)
+		return 0;
 
 	size_t need = DRCOM_ND_RA_SIZE;
 	if (opts->include_slla && opts->slla)
 		need += DRCOM_ND_OPT_LLADDR_SIZE;
 	need += (size_t)ra->n_prefixes * DRCOM_ND_OPT_PI_SIZE;
+	need += (size_t)opts->n_extra_prefixes * DRCOM_ND_OPT_PI_SIZE;
 	if (ra->has_mtu && opts->relay_mtu)
 		need += DRCOM_ND_OPT_MTU_SIZE;
 	if (cap < need)
@@ -278,6 +281,21 @@ size_t drcom_icmp6_build_ra(uint8_t *out,
 		pi->preferred_lifetime = htonl(ra->prefixes[i].preferred_lifetime);
 		pi->reserved = 0;
 		pi->prefix = ra->prefixes[i].prefix;
+		p += DRCOM_ND_OPT_PI_SIZE;
+	}
+
+	/* Extra prefixes: same re-origination flag policy as relayed PIOs
+	 *  (A kept, L clear) with configured lifetimes. */
+	for (unsigned i = 0; i < opts->n_extra_prefixes; i++) {
+		struct drcom_nd_opt_pi *pi = (struct drcom_nd_opt_pi *)p;
+		pi->type = DRCOM_ND_OPT_PI;
+		pi->len = 4;
+		pi->prefix_len = opts->extra_prefixes[i].prefix_len;
+		pi->flags = DRCOM_ND_OPT_PI_FLAG_AUTO;
+		pi->valid_lifetime = htonl(opts->extra_prefixes[i].valid_lifetime);
+		pi->preferred_lifetime = htonl(opts->extra_prefixes[i].preferred_lifetime);
+		pi->reserved = 0;
+		pi->prefix = opts->extra_prefixes[i].prefix;
 		p += DRCOM_ND_OPT_PI_SIZE;
 	}
 

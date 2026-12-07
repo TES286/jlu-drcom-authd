@@ -232,6 +232,17 @@ int drcom_icmp6_parse_ipv6(const uint8_t *buf, size_t len, drcom_ipv6_pkt_t *out
  * is too small.  The checksum field is left zero: the kernel fills it. */
 
 /**
+ * An extra Prefix Information Option advertised in addition to the
+ * relayed upstream PIOs (configured prefixes, e.g. a local ULA).
+ */
+typedef struct {
+	struct in6_addr prefix;
+	uint8_t prefix_len;
+	uint32_t valid_lifetime;	 /**< seconds, host order */
+	uint32_t preferred_lifetime; /**< seconds, host order */
+} drcom_icmp6_extra_prefix_t;
+
+/**
  * Re-origination policy applied by drcom_icmp6_build_ra().
  */
 typedef struct {
@@ -247,13 +258,18 @@ typedef struct {
 	/** Emit a SLLA option with @p slla (our MAC on the downstream link). */
 	bool include_slla;
 	const uint8_t *slla; /**< 6 bytes, used when include_slla */
+	/** Extra prefixes appended after the relayed PIOs (may be NULL/0). */
+	const drcom_icmp6_extra_prefix_t *extra_prefixes;
+	unsigned n_extra_prefixes;
 } drcom_icmp6_ra_build_opts_t;
 
 /**
  * Build a re-originated Router Advertisement from a parsed upstream RA.
  * PIOs, MTU (per policy) and header fields are copied with lifetimes
  * taken verbatim from @p ra; the caller is expected to decay them first
- * when serving a cached RA.
+ * when serving a cached RA.  Extra prefixes (opts->extra_prefixes) are
+ * appended after the relayed PIOs and carry the same re-origination
+ * flag policy: the A (autonomous) bit set, no L (on-link) bit.
  */
 size_t drcom_icmp6_build_ra(uint8_t *out,
 							size_t cap,
